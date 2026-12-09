@@ -19,15 +19,18 @@ build() {
 package() {
   install -Dm755 "$srcdir/target/release/rnote" "$pkgdir/usr/bin/rnote"
   install -Dm644 "$RNOTE_SRC/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "$RNOTE_SRC/crates/rnote-egui/data/icons/application-rnote.ico" \
-    "$pkgdir/usr/share/icons/hicolor/scalable/apps/rnote.ico"
-  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/rnote.desktop" <<DESKTOP
+  install -Dm644 "$RNOTE_SRC/crates/rnote-egui/data/icons/scalable/apps/rnote.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.github.flxzt.rnote.svg"
+  install -Dm644 "$RNOTE_SRC/crates/rnote-egui/data/icons/rnote-256.png" \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/com.github.flxzt.rnote.png"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/com.github.flxzt.rnote.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Rnote
 Comment=$pkgdesc
 Exec=rnote %f
-Icon=rnote
+Icon=com.github.flxzt.rnote
+StartupWMClass=com.github.flxzt.rnote
 Categories=Graphics;Office;
 MimeType=application/rnote;
 DESKTOP

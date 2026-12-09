@@ -33,6 +33,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Rnote")
             .with_app_id("com.github.flxzt.rnote")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../data/icons/rnote-256.png"))
+                    .expect("the bundled icon is a valid png"),
+            )
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([530.0, 460.0]),
         ..Default::default()
