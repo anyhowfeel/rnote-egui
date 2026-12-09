@@ -8,7 +8,7 @@ url='https://github.com/anyhowfeel/rnote-egui'
 license=('GPL-3.0-or-later')
 depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'mesa' 'vulkan-icd-loader' 'fontconfig' 'alsa-lib')
 makedepends=('rust' 'cargo' 'cmake' 'pkgconf' 'clang')
-options=('!lto')
+options=('!lto' '!debug')
 
 build() {
   cd "$RNOTE_SRC"
