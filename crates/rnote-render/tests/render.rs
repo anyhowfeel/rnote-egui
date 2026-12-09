@@ -398,6 +398,7 @@ fn font_families_include_registered_fonts() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs a COLR color emoji font, which only Windows ships")]
 fn emojis_use_the_color_font_of_the_system() {
     let pixels = render_raster(64, 64, Affine::IDENTITY, |cx| {
         let layout = cx
