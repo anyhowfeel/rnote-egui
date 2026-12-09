@@ -28,7 +28,7 @@ where
     /// Used for exporting.
     fn gen_svg(&self) -> Result<Svg, anyhow::Error> {
         let bounds = self.bounds();
-        Svg::gen_with_cairo(|cx| self.draw_to_cairo(cx, 1.0), bounds)
+        Svg::gen_with_piet(|cx| self.draw(cx, 1.0), bounds)
     }
 
     /// Generate bitmap images for rendering in the app.

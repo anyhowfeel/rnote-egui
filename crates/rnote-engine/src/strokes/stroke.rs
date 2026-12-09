@@ -37,6 +37,10 @@ pub enum Stroke {
     VectorImage(VectorImage),
     #[serde(rename = "bitmapimage")]
     BitmapImage(BitmapImage),
+    #[serde(rename = "diagramnode")]
+    DiagramNode(crate::diagram::DiagramNode),
+    #[serde(rename = "diagramconnector")]
+    DiagramConnector(crate::diagram::DiagramConnector),
 }
 
 impl Content for Stroke {
@@ -47,6 +51,8 @@ impl Content for Stroke {
             Stroke::TextStroke(textstroke) => textstroke.gen_svg(),
             Stroke::VectorImage(vectorimage) => vectorimage.gen_svg(),
             Stroke::BitmapImage(bitmapimage) => bitmapimage.gen_svg(),
+            Stroke::DiagramNode(node) => node.gen_svg(),
+            Stroke::DiagramConnector(connector) => connector.gen_svg(),
         }
     }
 
@@ -61,6 +67,8 @@ impl Content for Stroke {
             Stroke::TextStroke(textstroke) => textstroke.gen_images(viewport, image_scale),
             Stroke::VectorImage(vectorimage) => vectorimage.gen_images(viewport, image_scale),
             Stroke::BitmapImage(bitmapimage) => bitmapimage.gen_images(viewport, image_scale),
+            Stroke::DiagramNode(node) => node.gen_images(viewport, image_scale),
+            Stroke::DiagramConnector(connector) => connector.gen_images(viewport, image_scale),
         }
     }
 
@@ -75,6 +83,8 @@ impl Content for Stroke {
             Stroke::TextStroke(textstroke) => textstroke.draw_highlight(cx, total_zoom),
             Stroke::VectorImage(vectorimage) => vectorimage.draw_highlight(cx, total_zoom),
             Stroke::BitmapImage(bitmapimage) => bitmapimage.draw_highlight(cx, total_zoom),
+            Stroke::DiagramNode(node) => node.draw_highlight(cx, total_zoom),
+            Stroke::DiagramConnector(connector) => connector.draw_highlight(cx, total_zoom),
         }
     }
 
@@ -85,6 +95,8 @@ impl Content for Stroke {
             Stroke::TextStroke(textstroke) => textstroke.update_geometry(),
             Stroke::VectorImage(vectorimage) => vectorimage.update_geometry(),
             Stroke::BitmapImage(bitmapimage) => bitmapimage.update_geometry(),
+            Stroke::DiagramNode(node) => node.update_geometry(),
+            Stroke::DiagramConnector(connector) => connector.update_geometry(),
         }
     }
 }
@@ -97,16 +109,8 @@ impl Drawable for Stroke {
             Stroke::TextStroke(textstroke) => textstroke.draw(cx, image_scale),
             Stroke::VectorImage(vectorimage) => vectorimage.draw(cx, image_scale),
             Stroke::BitmapImage(bitmapimage) => bitmapimage.draw(cx, image_scale),
-        }
-    }
-
-    fn draw_to_cairo(&self, cx: &cairo::Context, image_scale: f64) -> anyhow::Result<()> {
-        match self {
-            Stroke::BrushStroke(brushstroke) => brushstroke.draw_to_cairo(cx, image_scale),
-            Stroke::ShapeStroke(shapestroke) => shapestroke.draw_to_cairo(cx, image_scale),
-            Stroke::TextStroke(textstroke) => textstroke.draw_to_cairo(cx, image_scale),
-            Stroke::VectorImage(vectorimage) => vectorimage.draw_to_cairo(cx, image_scale),
-            Stroke::BitmapImage(bitmapimage) => bitmapimage.draw_to_cairo(cx, image_scale),
+            Stroke::DiagramNode(node) => node.draw(cx, image_scale),
+            Stroke::DiagramConnector(connector) => connector.draw(cx, image_scale),
         }
     }
 }
@@ -119,6 +123,8 @@ impl Shapeable for Stroke {
             Self::TextStroke(textstroke) => textstroke.bounds(),
             Self::VectorImage(vectorimage) => vectorimage.bounds(),
             Self::BitmapImage(bitmapimage) => bitmapimage.bounds(),
+            Self::DiagramNode(node) => node.bounds(),
+            Self::DiagramConnector(connector) => connector.bounds(),
         }
     }
 
@@ -129,6 +135,8 @@ impl Shapeable for Stroke {
             Self::TextStroke(textstroke) => textstroke.hitboxes(),
             Self::VectorImage(vectorimage) => vectorimage.hitboxes(),
             Self::BitmapImage(bitmapimage) => bitmapimage.hitboxes(),
+            Self::DiagramNode(node) => node.hitboxes(),
+            Self::DiagramConnector(connector) => connector.hitboxes(),
         }
     }
 
@@ -139,6 +147,8 @@ impl Shapeable for Stroke {
             Self::TextStroke(textstroke) => textstroke.outline_path(),
             Self::VectorImage(vectorimage) => vectorimage.outline_path(),
             Self::BitmapImage(bitmapimage) => bitmapimage.outline_path(),
+            Self::DiagramNode(node) => node.outline_path(),
+            Self::DiagramConnector(connector) => connector.outline_path(),
         }
     }
 }
@@ -161,6 +171,12 @@ impl Transformable for Stroke {
             Self::BitmapImage(bitmapimage) => {
                 bitmapimage.translate(offset);
             }
+            Self::DiagramNode(node) => {
+                node.translate(offset);
+            }
+            Self::DiagramConnector(connector) => {
+                connector.translate(offset);
+            }
         }
     }
 
@@ -180,6 +196,12 @@ impl Transformable for Stroke {
             }
             Self::BitmapImage(bitmapimage) => {
                 bitmapimage.rotate(angle, center);
+            }
+            Self::DiagramNode(node) => {
+                node.rotate(angle, center);
+            }
+            Self::DiagramConnector(connector) => {
+                connector.rotate(angle, center);
             }
         }
     }
@@ -201,6 +223,12 @@ impl Transformable for Stroke {
             Self::BitmapImage(bitmapimage) => {
                 bitmapimage.scale(scale);
             }
+            Self::DiagramNode(node) => {
+                node.scale(scale);
+            }
+            Self::DiagramConnector(connector) => {
+                connector.scale(scale);
+            }
         }
     }
 }
@@ -214,8 +242,35 @@ impl Stroke {
             Stroke::BrushStroke(_) => StrokeLayer::UserLayer(0),
             Stroke::ShapeStroke(_) => StrokeLayer::UserLayer(0),
             Stroke::TextStroke(_) => StrokeLayer::UserLayer(0),
+            Stroke::DiagramNode(_) | Stroke::DiagramConnector(_) => StrokeLayer::UserLayer(0),
             Stroke::VectorImage(_) | Stroke::BitmapImage(_) => StrokeLayer::Image,
         }
+    }
+
+    /// Whether erasing removes the stroke. Text and imported images are left alone, while formulas
+    /// stand for handwriting.
+    pub fn is_erasable(&self) -> bool {
+        match self {
+            Stroke::BrushStroke(_) | Stroke::ShapeStroke(_) => true,
+            Stroke::DiagramNode(_) | Stroke::DiagramConnector(_) => true,
+            Stroke::VectorImage(image) => image.formula.is_some(),
+            Stroke::TextStroke(_) | Stroke::BitmapImage(_) => false,
+        }
+    }
+
+    /// The lines a zigzag has to cross to erase the stroke.
+    pub fn scribble_targets(&self) -> kurbo::BezPath {
+        let mut path = self.outline_path();
+        // The outline of an image is only its frame, which a zigzag within it does not reach
+        if let Stroke::VectorImage(image) = self {
+            let half = image.rectangle.cuboid.half_extents;
+            for end in [Vector2::new(half.x, 0.0), Vector2::new(0.0, half.y)] {
+                let [from, to] = [-end, end].map(|p| image.rectangle.affine.transform_point2(p));
+                path.move_to((from.x, from.y));
+                path.line_to((to.x, to.y));
+            }
+        }
+        path
     }
 
     /// Invert the brightness of all colors of the stroke.
@@ -259,8 +314,23 @@ impl Stroke {
 
                 true
             }
-            Stroke::VectorImage(_) => false,
+            Stroke::VectorImage(image) => {
+                image.recolor_formula(|color| color.to_inverted_brightness_color())
+            }
             Stroke::BitmapImage(_) => false,
+            Stroke::DiagramNode(node) => {
+                node.style.fill_color = node.style.fill_color.to_inverted_brightness_color();
+                node.style.stroke_color = node.style.stroke_color.to_inverted_brightness_color();
+                node.text_style.color = node.text_style.color.to_inverted_brightness_color();
+                true
+            }
+            Stroke::DiagramConnector(connector) => {
+                connector.stroke_color = connector.stroke_color.to_inverted_brightness_color();
+                connector.label_text.color =
+                    connector.label_text.color.to_inverted_brightness_color();
+                connector.label_bg = connector.label_bg.to_inverted_brightness_color();
+                true
+            }
         }
     }
 
@@ -300,8 +370,18 @@ impl Stroke {
 
                 true
             }
-            Stroke::VectorImage(_) => false,
+            Stroke::VectorImage(image) => image.recolor_formula(|color| color.to_darkest_color()),
             Stroke::BitmapImage(_) => false,
+            Stroke::DiagramNode(node) => {
+                node.style.stroke_color = node.style.stroke_color.to_darkest_color();
+                node.text_style.color = node.text_style.color.to_darkest_color();
+                true
+            }
+            Stroke::DiagramConnector(connector) => {
+                connector.stroke_color = connector.stroke_color.to_darkest_color();
+                connector.label_text.color = connector.label_text.color.to_darkest_color();
+                true
+            }
         }
     }
 
@@ -682,6 +762,92 @@ impl Stroke {
 
                 let bounds = bitmapimage.bounds();
 
+                Some(xoppformat::XoppStrokeType::XoppImage(
+                    xoppformat::XoppImage {
+                        left: utils::convert_value_dpi(
+                            bounds.mins[0],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        top: utils::convert_value_dpi(
+                            bounds.mins[1],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        right: utils::convert_value_dpi(
+                            bounds.maxs[0],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        bottom: utils::convert_value_dpi(
+                            bounds.maxs[1],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        data: base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            png_data,
+                        ),
+                    },
+                ))
+            }
+            Stroke::DiagramNode(node) => {
+                let png_data = match node.export_to_bitmap_image_bytes(
+                    image::ImageFormat::Png,
+                    Engine::STROKE_EXPORT_IMAGE_SCALE,
+                ) {
+                    Ok(image_bytes) => image_bytes,
+                    Err(e) => {
+                        error!(
+                            "Exporting DiagramNode to image bytes failed while converting Stroke to Xopp, Err: {e:?}"
+                        );
+                        return None;
+                    }
+                };
+                let bounds = node.bounds();
+                Some(xoppformat::XoppStrokeType::XoppImage(
+                    xoppformat::XoppImage {
+                        left: utils::convert_value_dpi(
+                            bounds.mins[0],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        top: utils::convert_value_dpi(
+                            bounds.mins[1],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        right: utils::convert_value_dpi(
+                            bounds.maxs[0],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        bottom: utils::convert_value_dpi(
+                            bounds.maxs[1],
+                            current_dpi,
+                            xoppformat::XoppFile::DPI,
+                        ),
+                        data: base64::Engine::encode(
+                            &base64::engine::general_purpose::STANDARD,
+                            png_data,
+                        ),
+                    },
+                ))
+            }
+            Stroke::DiagramConnector(connector) => {
+                let png_data = match connector.export_to_bitmap_image_bytes(
+                    image::ImageFormat::Png,
+                    Engine::STROKE_EXPORT_IMAGE_SCALE,
+                ) {
+                    Ok(image_bytes) => image_bytes,
+                    Err(e) => {
+                        error!(
+                            "Exporting DiagramConnector to image bytes failed while converting Stroke to Xopp, Err: {e:?}"
+                        );
+                        return None;
+                    }
+                };
+                let bounds = connector.bounds();
                 Some(xoppformat::XoppStrokeType::XoppImage(
                     xoppformat::XoppImage {
                         left: utils::convert_value_dpi(

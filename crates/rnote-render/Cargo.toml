@@ -1,0 +1,28 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+name = "rnote-render"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+base64 = { workspace = true }
+krilla = { workspace = true }
+krilla-svg = { workspace = true }
+fontique = { workspace = true }
+kurbo = { workspace = true }
+parley = { workspace = true }
+piet = { workspace = true }
+resvg = { workspace = true }
+roxmltree = { workspace = true }
+skrifa = { workspace = true }
+tiny-skia = { workspace = true }
+tracing = { workspace = true }
+usvg = { workspace = true }
+
+[dev-dependencies]
+hayro-syntax = { workspace = true }

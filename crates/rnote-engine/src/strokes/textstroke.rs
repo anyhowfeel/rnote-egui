@@ -16,7 +16,7 @@ use std::ops::Range;
 use tracing::error;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename = "font_style")]
 pub enum FontStyle {
     #[serde(rename = "regular")]
@@ -49,7 +49,7 @@ impl From<FontStyle> for piet::FontStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename = "text_style")]
 pub enum TextAlignment {
     #[serde(rename = "start")]
@@ -260,7 +260,7 @@ impl TextStyle {
         }
 
         // We need to sort the ranges before adding them to the text layout, else attributes might be skipped.
-        // The cairo backend asserts for it in debug builds.
+        // piet backends may assert for it in debug builds.
         //
         // see https://docs.rs/piet/latest/piet/trait.TextLayoutBuilder.html#tymethod.range_attribute
         let mut ranged_text_attributes = self.ranged_text_attributes.clone();
@@ -344,7 +344,7 @@ impl TextStyle {
         selection_cursor: &GraphemeCursor,
     ) -> anyhow::Result<Vec<kurbo::Rect>> {
         let text_layout = self
-            .build_text_layout(&mut piet_cairo::CairoText::new(), text)
+            .build_text_layout(&mut rnote_render::Text::new(), text)
             .map_err(|e| anyhow::anyhow!("Building text layout failed, Err: {e:?}"))?;
 
         let range = if selection_cursor.cur_cursor() >= cursor.cur_cursor() {
@@ -365,8 +365,7 @@ impl TextStyle {
         affine: &DAffine2,
         camera: &Camera,
     ) -> anyhow::Result<()> {
-        const CURSOR_COLOR: piet::Color = color::GNOME_DARKS[2];
-        const CURSOR_OUTLINE_COLOR: piet::Color = color::GNOME_BRIGHTS[0];
+        const CURSOR_COLOR: piet::Color = piet::Color::rgb8(0x0D, 0x99, 0xFF);
         let text_cursor_width = 2.0 / camera.total_zoom();
 
         if let Ok(cursor_line_metric) =
@@ -388,14 +387,8 @@ impl TextStyle {
 
             cx.stroke_styled(
                 text_cursor,
-                &CURSOR_OUTLINE_COLOR,
-                text_cursor_width,
-                &piet::StrokeStyle::default().line_cap(piet::LineCap::Butt),
-            );
-            cx.stroke_styled(
-                text_cursor,
                 &CURSOR_COLOR,
-                text_cursor_width * 0.8,
+                text_cursor_width,
                 &piet::StrokeStyle::default().line_cap(piet::LineCap::Butt),
             );
         }
@@ -475,7 +468,7 @@ impl Shapeable for TextStroke {
     fn bounds(&self) -> Aabb {
         let untransformed_size = self
             .text_style
-            .untransformed_size(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .untransformed_size(&mut rnote_render::Text::new(), self.text.clone())
             .unwrap_or(Vector2::splat(self.text_style.font_size))
             .maxs(&Vector2::splat(1.));
 
@@ -486,7 +479,7 @@ impl Shapeable for TextStroke {
     fn hitboxes(&self) -> Vec<Aabb> {
         let text_layout = match self
             .text_style
-            .build_text_layout(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .build_text_layout(&mut rnote_render::Text::new(), self.text.clone())
         {
             Ok(text_layout) => text_layout,
             Err(e) => {
@@ -558,7 +551,7 @@ impl TextStroke {
     pub fn get_cursor_for_global_coord(&self, coord: Vector2) -> anyhow::Result<GraphemeCursor> {
         let text_layout = self
             .text_style
-            .build_text_layout(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .build_text_layout(&mut rnote_render::Text::new(), self.text.clone())
             .map_err(|e| anyhow::anyhow!("Building text layout failed, Err: {e:?}"))?;
         let hit_test_point = text_layout.hit_test_point(
             self.affine
@@ -916,9 +909,9 @@ impl TextStroke {
     pub fn move_cursor_line_start(&self, cursor: &mut GraphemeCursor) {
         if let Ok(lines) = self
             .text_style
-            .lines(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .lines(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(hittest_position) = self.text_style.cursor_hittest_position(
-                &mut piet_cairo::CairoText::new(),
+                &mut rnote_render::Text::new(),
                 self.text.clone(),
                 cursor,
             )
@@ -930,9 +923,9 @@ impl TextStroke {
     pub fn move_cursor_line_end(&self, cursor: &mut GraphemeCursor) {
         if let Ok(lines) = self
             .text_style
-            .lines(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .lines(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(hittest_position) = self.text_style.cursor_hittest_position(
-                &mut piet_cairo::CairoText::new(),
+                &mut rnote_render::Text::new(),
                 self.text.clone(),
                 cursor,
             )
@@ -960,12 +953,12 @@ impl TextStroke {
     pub fn move_cursor_line_down(&self, cursor: &mut GraphemeCursor) {
         if let Ok(text_layout) = self
             .text_style
-            .build_text_layout(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .build_text_layout(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(lines) = self
                 .text_style
-                .lines(&mut piet_cairo::CairoText::new(), self.text.clone())
+                .lines(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(hittest_position) = self.text_style.cursor_hittest_position(
-                &mut piet_cairo::CairoText::new(),
+                &mut rnote_render::Text::new(),
                 self.text.clone(),
                 cursor,
             )
@@ -988,12 +981,12 @@ impl TextStroke {
     pub fn move_cursor_line_up(&self, cursor: &mut GraphemeCursor) {
         if let Ok(text_layout) = self
             .text_style
-            .build_text_layout(&mut piet_cairo::CairoText::new(), self.text.clone())
+            .build_text_layout(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(lines) = self
                 .text_style
-                .lines(&mut piet_cairo::CairoText::new(), self.text.clone())
+                .lines(&mut rnote_render::Text::new(), self.text.clone())
             && let Ok(hittest_position) = self.text_style.cursor_hittest_position(
-                &mut piet_cairo::CairoText::new(),
+                &mut rnote_render::Text::new(),
                 self.text.clone(),
                 cursor,
             )

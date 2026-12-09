@@ -9,13 +9,12 @@
 //! The main entry point is the [Engine] struct.
 
 // Modules
-#[cfg(feature = "ui")]
 pub mod audioplayer;
 pub mod camera;
+pub mod diagram;
 pub mod document;
 pub mod drawable;
 pub mod engine;
-pub mod ext;
 pub mod fileformats;
 pub mod image;
 pub mod pens;
@@ -25,11 +24,11 @@ pub mod store;
 pub mod strokes;
 pub mod svg;
 pub mod tasks;
+pub mod typeset;
 pub mod utils;
 pub mod widgetflags;
 
 // Re-exports
-#[cfg(feature = "ui")]
 pub use audioplayer::AudioPlayer;
 pub use camera::Camera;
 pub use document::Document;

@@ -1,7 +1,11 @@
 // Imports
 use crate::engine::EngineView;
+use crate::engine::frame::push_rasterized;
 use p2d::bounding_volume::Aabb;
 use piet::RenderContext;
+use rnote_compose::ext::{AabbExt, DAffine2Ext};
+use rnote_frame::Frame;
+use rnote_render::RenderCx;
 
 /// Trait for types that can draw themselves on a [piet::RenderContext].
 pub trait Drawable {
@@ -12,13 +16,6 @@ pub trait Drawable {
     /// `image_scale` is the scale-factor of generated images within the type.
     /// The content should not be zoomed by it!
     fn draw(&self, cx: &mut impl piet::RenderContext, image_scale: f64) -> anyhow::Result<()>;
-
-    /// Draw itself to a [cairo::Context].
-    fn draw_to_cairo(&self, cx: &cairo::Context, image_scale: f64) -> anyhow::Result<()> {
-        let mut piet_cx = piet_cairo::CairoRenderContext::new(cx);
-        self.draw(&mut piet_cx, image_scale)?;
-        piet_cx.finish().map_err(|e| anyhow::anyhow!("{e:?}"))
-    }
 }
 
 /// Trait for types that can draw themselves on the document.
@@ -31,56 +28,27 @@ pub trait DrawableOnDoc {
     /// Draw itself on the document.
     ///
     /// The implementers are expected to save/restore the drawing context.
-    fn draw_on_doc(
-        &self,
-        cx: &mut piet_cairo::CairoRenderContext,
-        engine_view: &EngineView,
-    ) -> anyhow::Result<()>;
+    fn draw_on_doc(&self, cx: &mut RenderCx, engine_view: &EngineView) -> anyhow::Result<()>;
 
-    /// Draw itself to a [cairo::Context]
-    fn draw_on_doc_to_cairo(
+    /// Rasterize itself into a texture on the frame, which is in surface coordinates.
+    fn draw_on_doc_to_frame(
         &self,
-        cx: &cairo::Context,
+        frame: &mut Frame,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
-        let mut piet_cx = piet_cairo::CairoRenderContext::new(cx);
-        self.draw_on_doc(&mut piet_cx, engine_view)?;
-        piet_cx.finish().map_err(|e| anyhow::anyhow!("{e:?}"))
-    }
+        let Some(bounds) = self.bounds_on_doc(engine_view) else {
+            return Ok(());
+        };
+        let camera = engine_view.camera;
+        // Restrict to the viewport, rasterizing very large bounds is expensive
+        let mut bounds_on_surface =
+            camera.transform_bounds(bounds.clamp(None, Some(camera.viewport())));
+        bounds_on_surface.ensure_positive();
+        bounds_on_surface.assert_valid()?;
 
-    /// Draw itself on the snapshot.
-    ///
-    /// The snapshot is expected to be untransformed in surface coordinate space.
-    #[cfg(feature = "ui")]
-    fn draw_on_doc_to_gtk_snapshot(
-        &self,
-        snapshot: &gtk4::Snapshot,
-        engine_view: &EngineView,
-    ) -> anyhow::Result<()> {
-        use crate::ext::GrapheneRectExt;
-        use gtk4::{graphene, prelude::*};
-        use rnote_compose::ext::{AabbExt, DAffine2Ext};
-
-        if let Some(bounds) = self.bounds_on_doc(engine_view) {
-            let viewport = engine_view.camera.viewport();
-            // Restrict to viewport as maximum bounds, else cairo is very unperformant
-            // and will even crash for very large bounds
-            let bounds = bounds.clamp(None, Some(viewport));
-            let mut bounds_on_surface = bounds
-                .scale(engine_view.camera.total_zoom())
-                .translate(-engine_view.camera.offset())
-                .ceil();
-            bounds_on_surface.ensure_positive();
-            bounds_on_surface.assert_valid()?;
-
-            snapshot.save();
-            let cairo_cx = snapshot.append_cairo(&graphene::Rect::from_p2d_aabb(bounds_on_surface));
-            let mut piet_cx = piet_cairo::CairoRenderContext::new(&cairo_cx);
-            piet_cx.transform(engine_view.camera.transform().to_kurbo());
-            self.draw_on_doc(&mut piet_cx, engine_view)?;
-            snapshot.restore();
-        }
-
-        Ok(())
+        push_rasterized(frame, bounds_on_surface, camera.scale_factor(), |cx| {
+            cx.transform(camera.transform().to_kurbo());
+            self.draw_on_doc(cx, engine_view)
+        })
     }
 }

@@ -177,7 +177,7 @@ impl Buildable for CubBezBuilder {
         }
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         match &self.state {
             CubBezBuilderState::Cp1 { start, cp1 }
             | CubBezBuilderState::Cp1Finished { start, cp1 } => {

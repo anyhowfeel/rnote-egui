@@ -121,7 +121,7 @@ impl Buildable for QuadBezBuilder {
         }
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         match &self.state {
             QuadBezBuilderState::Cp { start, cp }
             | QuadBezBuilderState::CpFinished { start, cp } => {

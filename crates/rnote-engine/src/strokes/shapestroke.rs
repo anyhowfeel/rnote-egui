@@ -1,14 +1,17 @@
 // Imports
-use super::Content;
+use super::{BrushStroke, Content};
 use crate::{Drawable, strokes::content};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
+use rnote_compose::PenPath;
 use rnote_compose::Style;
 use rnote_compose::Transformable;
 use rnote_compose::ext::AabbExt;
 use rnote_compose::shapes::Shape;
 use rnote_compose::shapes::Shapeable;
 use rnote_compose::style::Composer;
+use rnote_compose::style::PressureCurve;
+use rnote_compose::style::smooth::SmoothOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +116,15 @@ impl ShapeStroke {
         shapestroke
     }
 
+    /// The outline as pen strokes which look like the shape, apart from its fill.
+    pub(crate) fn outline_brushstrokes(&self) -> Vec<BrushStroke> {
+        let style = outline_style(&self.style);
+        PenPath::trace(self.shape.outline_path())
+            .into_iter()
+            .map(|path| BrushStroke::from_penpath(path, style.clone()))
+            .collect()
+    }
+
     fn gen_hitboxes_int(&self) -> Vec<Aabb> {
         let width = self.style.stroke_width();
 
@@ -121,5 +133,29 @@ impl ShapeStroke {
             .into_iter()
             .map(|hitbox| hitbox.loosened(width * 0.5))
             .collect()
+    }
+}
+
+/// Shapes have a uniform width, and pen paths can't be drawn in the rough style.
+fn outline_style(style: &Style) -> Style {
+    match style {
+        Style::Smooth(options) => {
+            let mut options = options.clone();
+            options.pressure_curve = PressureCurve::Const;
+            options.fill_color = None;
+            Style::Smooth(options)
+        }
+        Style::Textured(options) => {
+            let mut options = options.clone();
+            options.pressure_curve = PressureCurve::Const;
+            Style::Textured(options)
+        }
+        Style::Rough(options) => {
+            let mut smooth = SmoothOptions::default();
+            smooth.stroke_width = options.stroke_width;
+            smooth.stroke_color = options.stroke_color;
+            smooth.pressure_curve = PressureCurve::Const;
+            Style::Smooth(smooth)
+        }
     }
 }

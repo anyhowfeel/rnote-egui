@@ -1,87 +1,37 @@
----
-
 name: CI
 
 "on":
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
-  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    if: github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
-    container: fedora:45
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
-
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-
-      - name: Install rust toolchain
-        id: toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100
-          components: rustfmt, clippy
-
-      - name: Prerequisites
-        run: |
-          dnf install -y just
-          just ci=true prerequisites-dev
-
-      - name: Cache
-        uses: actions/cache@v5.1.0
-        env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 10
+          components: rustfmt
+      - uses: actions/cache@v5.1.0
         with:
           path: |
-            _mesonbuild/cargo-home/bin/
-            _mesonbuild/cargo-home/registry/index/
-            _mesonbuild/cargo-home/registry/cache/
-            _mesonbuild/cargo-home/git/db/
-            _mesonbuild/target/
-          key: "cargo-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}-
-            ${{ hashFiles('**/Cargo.lock') }}-${{ github.workflow_sha }}"
-          restore-keys: cargo-${{ runner.os }}-${{ steps.toolchain.outputs.cachekey }}
-
-      - name: Setup
-        run: just ci=true setup-dev
-
-      - name: Fmt-check
-        run: just ci=true fmt-check
-
-      - name: Build
-        run: just ci=true build
-
-      - name: Install
-        run: just ci=true install
-
-      - name: Test
-        run: just ci=true test
-
-      - name: Test file compatibility
-        run: just ci=true test-file-compatibility
-
-      - name: Lint
-        env:
-          RUSTFLAGS: -Dwarnings
-        run: just ci=true lint || echo "::warning title=Lint::Linting failed"
-        continue-on-error: true
-
-      - name: Lint dependencies
-        run: just ci=true lint-dependencies || echo "::warning title=Lint-dependencies::Linting dependencies failed"
-        continue-on-error: true
-
-      - name: Upload test report
-        uses: actions/upload-artifact@v7.0.2
-        if: success() || failure()
-        with:
-          name: test-results
-          path: target/nextest/ci/test-report-junit.xml
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig-dev libasound2-dev libvulkan-dev fonts-noto-color-emoji
+      - run: cargo fmt --check
+      - run: cargo test --workspace --locked

@@ -1,15 +1,21 @@
 // Imports
 use super::StrokeContent;
+use super::ink::Ink;
 use crate::document::Layout;
 use crate::engine_view_mut;
-use crate::pens::PenStyle;
+use crate::pens::{Pen, PenStyle};
 use crate::store::StrokeKey;
 use crate::store::chrono_comp::StrokeLayer;
-use crate::strokes::{BitmapImage, Stroke, VectorImage};
+use crate::strokes::{BitmapImage, Stroke, TextStroke, VectorImage};
 use crate::strokes::{Resize, resize::ImageSizeOption, resize::calculate_resize_ratio};
+use crate::typeset::Formula;
 use crate::{Engine, WidgetFlags};
+use anyhow::Context;
 use futures::channel::oneshot;
+use p2d::bounding_volume::Aabb;
 use p2d::math::Vector2;
+use rnote_compose::Color;
+use rnote_compose::Transformable;
 use rnote_compose::ext::Vector2Ext;
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
@@ -17,8 +23,20 @@ use std::ops::Range;
 use std::time::Instant;
 use tracing::error;
 
+/// The font size of new emoji stickers on screen, whatever the zoom.
+const STICKER_SCREEN_FONT_SIZE: f64 = 36.0;
+/// The font size formulas are typeset in before they are fitted to the handwriting.
+
 #[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, num_derive::FromPrimitive, num_derive::ToPrimitive,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    num_derive::FromPrimitive,
+    num_derive::ToPrimitive,
 )]
 #[serde(rename = "pdf_import_pages_type")]
 pub enum PdfImportPagesType {
@@ -48,7 +66,15 @@ impl TryFrom<u32> for PdfImportPagesType {
 }
 
 #[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, num_derive::FromPrimitive, num_derive::ToPrimitive,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    num_derive::FromPrimitive,
+    num_derive::ToPrimitive,
 )]
 #[serde(rename = "pdf_import_page_spacing")]
 pub enum PdfImportPageSpacing {
@@ -138,6 +164,18 @@ pub struct ImportPrefs {
 }
 
 impl Engine {
+    /// The document position imported content is placed at: `target_pos` if given,
+    /// otherwise near the top left corner of the viewport, but not outside of the document.
+    pub fn stroke_import_pos(&self, target_pos: Option<Vector2>) -> Vector2 {
+        target_pos.unwrap_or_else(|| {
+            self.camera
+                .transform()
+                .inverse()
+                .transform_point2(Stroke::IMPORT_OFFSET_DEFAULT)
+                .maxs(&Vector2::new(self.document.x, self.document.y))
+        })
+    }
+
     /// Generate a vectorimage from the bytes.
     ///
     /// The bytes are expected to be from a valid UTF-8 encoded Svg string.
@@ -339,6 +377,107 @@ impl Engine {
         widget_flags
     }
 
+    /// Replace handwriting with the typeset LaTeX formula, fitted into the area it covers and drawn
+    /// in its color.
+    pub fn replace_ink_with_formula(
+        &mut self,
+        ink: &Ink,
+        latex: &str,
+    ) -> anyhow::Result<WidgetFlags> {
+        self.replace_ink(ink, |area, color| {
+            let mut formula = VectorImage::from_formula(Formula {
+                latex: latex.to_owned(),
+                color,
+            })?;
+            let scale = (area.extents() / formula.bounds().extents()).min_element();
+            formula.scale(Vector2::splat(scale));
+            formula.translate(area.center() - formula.bounds().center());
+            Ok(Stroke::VectorImage(formula))
+        })
+    }
+
+    /// Replace handwriting with typed text of the same color, about as large and in its place.
+    pub fn replace_ink_with_text(&mut self, ink: &Ink, text: &str) -> anyhow::Result<WidgetFlags> {
+        anyhow::ensure!(!text.trim().is_empty(), "there is no text");
+        let mut style = self
+            .config
+            .read()
+            .pens_config
+            .typewriter_config
+            .text_style
+            .clone();
+        style.ranged_text_attributes.clear();
+        style.set_max_width(None);
+        self.replace_ink(ink, |area, color| {
+            style.color = color;
+            let natural = TextStroke::new(text.to_owned(), Vector2::ZERO, style.clone());
+            // Handwriting is wider than type, so only its height says how large it was written, as
+            // far as the letters of the text reach up and down. It must not outgrow its width.
+            let ratio = area.extents() / natural.bounds().extents();
+            let by_height = if text.lines().count() > 1 {
+                style.font_size * ratio.y
+            } else {
+                area.extents().y / ink_height_in_ems(text)
+            };
+            style.font_size = by_height.min(style.font_size * ratio.x);
+            let mut typed = TextStroke::new(text.to_owned(), Vector2::ZERO, style);
+            let center = typed.bounds().center();
+            typed.translate(area.center() - center);
+            Ok(Stroke::TextStroke(typed))
+        })
+    }
+
+    /// Swap handwriting for a selected stroke made for its area and color, as one history entry.
+    fn replace_ink(
+        &mut self,
+        ink: &Ink,
+        replacement: impl FnOnce(Aabb, Color) -> anyhow::Result<Stroke>,
+    ) -> anyhow::Result<WidgetFlags> {
+        let area = self
+            .store
+            .bounds_for_strokes(&ink.keys)
+            .context("the handwriting is gone")?;
+        let color = ink
+            .keys
+            .iter()
+            .find_map(|&key| match self.store.get_stroke_ref(key)? {
+                Stroke::BrushStroke(brush) => brush.style.stroke_color(),
+                _ => None,
+            })
+            .unwrap_or(Color::BLACK);
+        let stroke = replacement(area, color)?;
+        self.store.set_trashed_keys(&ink.keys, true);
+        Ok(self.insert_selected(stroke))
+    }
+
+    /// Insert an emoji into the text being edited, or else as a sticker in the middle of the view.
+    pub fn insert_emoji(&mut self, emoji: String) -> WidgetFlags {
+        if let Pen::Typewriter(typewriter) = self.penholder.current_pen_ref()
+            && typewriter.is_handling_text_input()
+        {
+            return self.insert_text(emoji, None);
+        }
+        let mut style = self
+            .config
+            .read()
+            .pens_config
+            .typewriter_config
+            .text_style
+            .clone();
+        style.ranged_text_attributes.clear();
+        style.set_max_width(None);
+        style.font_size = STICKER_SCREEN_FONT_SIZE / self.camera.total_zoom();
+        let mut sticker = TextStroke::new(emoji, Vector2::ZERO, style);
+        let bounds = sticker.bounds();
+        sticker.translate(self.camera.viewport().center() - bounds.center());
+        self.insert_selected(Stroke::TextStroke(sticker))
+    }
+
+    fn insert_selected(&mut self, stroke: Stroke) -> WidgetFlags {
+        let widget_flags = self.import_generated_content(vec![(stroke, None)], false);
+        widget_flags | self.update_rendering_current_viewport()
+    }
+
     /// Insert text.
     pub fn insert_text(&mut self, text: String, pos: Option<Vector2>) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
@@ -384,6 +523,51 @@ impl Engine {
         };
         let inserted_keys = self.store.insert_stroke_content(content, ratio, pos);
 
+        // Remap DiagramIds on pasted DiagramNodes & DiagramConnectors so copies are independent
+        // while preserving internal arrow links between the pasted nodes.
+        let mut id_map = std::collections::HashMap::new();
+        for &key in &inserted_keys {
+            if let Some(crate::strokes::Stroke::DiagramNode(node)) = self.store.get_stroke_mut(key)
+            {
+                let new_id = crate::diagram::DiagramId::new();
+                id_map.insert(node.id, new_id);
+                node.id = new_id;
+            }
+        }
+        if !id_map.is_empty()
+            || inserted_keys.iter().any(|&k| {
+                matches!(
+                    self.store.get_stroke_ref(k),
+                    Some(crate::strokes::Stroke::DiagramConnector(_))
+                )
+            })
+        {
+            let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+            for &key in &inserted_keys {
+                if let Some(crate::strokes::Stroke::DiagramConnector(conn)) =
+                    self.store.get_stroke_mut(key)
+                {
+                    conn.id = crate::diagram::DiagramId::new();
+                    if let crate::diagram::ConnectorEndpoint::Attached { node_id, .. } =
+                        &mut conn.start
+                    {
+                        if let Some(&mapped) = id_map.get(node_id) {
+                            *node_id = mapped;
+                        }
+                    }
+                    if let crate::diagram::ConnectorEndpoint::Attached { node_id, .. } =
+                        &mut conn.end
+                    {
+                        if let Some(&mapped) = id_map.get(node_id) {
+                            *node_id = mapped;
+                        }
+                    }
+                    conn.recompute_route(|id| lookup.get(&id));
+                }
+            }
+            crate::diagram::ops::reroute_all_connectors(&mut self.store);
+        }
+
         // re generate view
         self.store.update_geometry_for_strokes(&inserted_keys);
         self.store.regenerate_rendering_in_viewport_threaded(
@@ -402,4 +586,29 @@ impl Engine {
 
         widget_flags
     }
+}
+
+/// How much of the font size a line of the text covers with ink, from its highest letter down to its
+/// lowest, for a usual typeface.
+fn ink_height_in_ems(text: &str) -> f64 {
+    const X_HEIGHT: f64 = 0.5;
+    const ASCENDER: f64 = 0.72;
+    const DESCENDER: f64 = 0.2;
+    let reaches_up = |c: char| {
+        c.is_uppercase()
+            || c.is_ascii_digit()
+            || "bdfhijklt".contains(c)
+            || (!c.is_ascii() && c.is_alphabetic())
+    };
+    let top = if text.chars().any(reaches_up) {
+        ASCENDER
+    } else {
+        X_HEIGHT
+    };
+    let bottom = if text.chars().any(|c| "gjpqy".contains(c)) {
+        DESCENDER
+    } else {
+        0.0
+    };
+    top + bottom
 }

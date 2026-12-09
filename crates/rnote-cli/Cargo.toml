@@ -17,7 +17,6 @@ async-fs = { workspace = true }
 clap = { workspace = true }
 dialoguer = { workspace = true }
 futures = { workspace = true }
-image = { workspace = true }
 indicatif = { workspace = true }
 open = { workspace = true }
 parry2d-f64 = { workspace = true }

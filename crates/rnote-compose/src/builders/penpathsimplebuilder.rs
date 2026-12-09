@@ -71,7 +71,7 @@ impl Buildable for PenPathSimpleBuilder {
         Some(pen_path.composed_bounds(style))
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, _zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, _zoom: f64) {
         cx.save().unwrap();
 
         if let Some(pen_path) = PenPath::try_from_elements(self.buffer.iter().copied()) {

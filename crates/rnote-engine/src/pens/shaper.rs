@@ -74,7 +74,7 @@ impl PenBehaviour for Shaper {
                     .new_style_seeds();
                 element.pos = engine_view
                     .document
-                    .snap_position(element.pos, engine_view.config);
+                    .snap_position(element.pos, engine_view.config.snap_positions);
 
                 self.state = ShaperState::BuildShape {
                     builder: new_builder(
@@ -131,7 +131,7 @@ impl PenBehaviour for Shaper {
                     PenEvent::Down { element, .. } | PenEvent::Up { element, .. } => {
                         element.pos = engine_view
                             .document
-                            .snap_position(element.pos, engine_view.config);
+                            .snap_position(element.pos, engine_view.config.snap_positions);
                     }
                     _ => {}
                 }
@@ -245,7 +245,7 @@ impl DrawableOnDoc for Shaper {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

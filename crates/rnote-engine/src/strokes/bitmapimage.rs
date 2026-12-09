@@ -100,6 +100,9 @@ impl Transformable for BitmapImage {
 }
 
 impl BitmapImage {
+    /// Largest PDF page, in pixels, rasterized on import.
+    const MAX_PDF_PAGE_PIXELS: f64 = (1u64 << 26) as f64;
+
     pub fn from_image_bytes(
         bytes: &[u8],
         pos: Vector2,
@@ -197,6 +200,15 @@ impl BitmapImage {
                     y_scale: (pdf_import_prefs.bitmap_scalefactor * page_zoom_fit) as f32,
                     bg_color: vello_cpu::color::AlphaColor::WHITE,
                 };
+
+                let scale = pdf_import_prefs.bitmap_scalefactor * page_zoom_fit;
+                let pixels = intrinsic_width * scale * intrinsic_height * scale;
+                if !(pixels <= Self::MAX_PDF_PAGE_PIXELS) {
+                    return Err(anyhow!(
+                        "PDF page {page_i} would render to more than {} pixels",
+                        Self::MAX_PDF_PAGE_PIXELS
+                    ));
+                }
 
                 // TODO: implement drawing page borders.
                 // Possibly with vello-cpu, since it already is a dependency of hayro

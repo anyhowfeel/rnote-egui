@@ -97,7 +97,7 @@ impl std::ops::DerefMut for SolidOptions {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename = "brush_config")]
 pub struct BrushConfig {
     #[serde(rename = "builder_type")]
@@ -110,6 +110,30 @@ pub struct BrushConfig {
     pub solid_options: SolidOptions,
     #[serde(rename = "textured_options")]
     pub textured_options: TexturedOptions,
+    /// Holding the pen still at the end of a stroke turns it into a shape.
+    #[serde(rename = "shape_recognition")]
+    pub shape_recognition: bool,
+    /// Zigzagging over strokes erases them.
+    #[serde(rename = "scribble_to_erase")]
+    pub scribble_to_erase: bool,
+    /// Recognized shapes attach to the points of the page background.
+    #[serde(rename = "snap_to_grid")]
+    pub snap_to_grid: bool,
+}
+
+impl Default for BrushConfig {
+    fn default() -> Self {
+        Self {
+            builder_type: PenPathBuilderType::default(),
+            style: BrushStyle::default(),
+            marker_options: MarkerOptions::default(),
+            solid_options: SolidOptions::default(),
+            textured_options: TexturedOptions::default(),
+            shape_recognition: true,
+            scribble_to_erase: true,
+            snap_to_grid: true,
+        }
+    }
 }
 
 impl BrushConfig {

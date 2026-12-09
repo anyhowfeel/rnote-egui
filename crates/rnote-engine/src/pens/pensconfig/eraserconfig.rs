@@ -5,7 +5,15 @@ use rnote_compose::penpath::Element;
 use serde::{Deserialize, Serialize};
 
 #[derive(
-    Debug, Clone, Copy, Serialize, Deserialize, num_derive::FromPrimitive, num_derive::ToPrimitive,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    num_derive::FromPrimitive,
+    num_derive::ToPrimitive,
 )]
 #[serde(rename = "eraser_style")]
 pub enum EraserStyle {

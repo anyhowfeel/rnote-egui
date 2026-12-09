@@ -315,6 +315,8 @@ impl Composer<Style> for Shape {
     Clone,
     Copy,
     Default,
+    PartialEq,
+    Eq,
     Serialize,
     Deserialize,
     num_derive::FromPrimitive,

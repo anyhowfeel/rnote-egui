@@ -142,7 +142,7 @@ impl Buildable for FociEllipseBuilder {
         }
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
         match &self.state {
             FociEllipseBuilderState::Start(first)

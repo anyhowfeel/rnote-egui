@@ -70,7 +70,7 @@ impl Buildable for ArrowBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
         let arrow = self.state_as_arrow();
         arrow.draw_composed(cx, style);

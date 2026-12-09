@@ -1,0 +1,88 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+    branches: [feat/diagram-collab-release]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+
+jobs:
+  windows-msi:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100
+      - uses: actions/cache@v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: cargo build --release --locked -p rnote-egui --bin rnote
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          dotnet tool install --global wix --version 4.0.5
+          wix build packaging/windows/rnote.wxs -d Version=$version -arch x64 -o "rnote-$version-x64.msi"
+          echo "VERSION=$version" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: msi
+          path: rnote-*-x64.msi
+
+  arch-package:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install git
+        run: pacman -Syu --noconfirm git
+      - uses: actions/checkout@v7.0.1
+      - name: Build package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          export RNOTE_SRC="$GITHUB_WORKSPACE" RNOTE_VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          chown -R builder .
+          cd packaging/arch
+          chown -R builder .
+          pacman -S --noconfirm --needed rust cmake pkgconf clang libxkbcommon wayland libx11 libxcursor libxi libxrandr mesa vulkan-icd-loader fontconfig alsa-lib
+          su builder -c "RNOTE_SRC=$RNOTE_SRC RNOTE_VERSION=$RNOTE_VERSION makepkg --nodeps --noconfirm"
+          cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: arch
+          path: rnote-*.pkg.tar.zst
+
+  publish:
+    needs: [windows-msi, arch-package]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Download artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --dir dist
+      - name: Release notes from CHANGELOG
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '/^## /{p = ($2 == v)} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "See CHANGELOG.md" > notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*/* --title "$GITHUB_REF_NAME" --notes-file notes.md --draft --prerelease

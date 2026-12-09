@@ -1,0 +1,67 @@
+[package]
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+name = "rnote-egui"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+rnote-collab = { workspace = true }
+rnote-compose = { workspace = true }
+rnote-engine = { workspace = true }
+rnote-frame = { workspace = true }
+rnote-render = { workspace = true }
+
+anyhow = { workspace = true }
+arboard = "3.7"
+bytemuck = { version = "1.23", features = ["derive"] }
+eframe = { version = "0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "persistence",
+    "wgpu",
+    "wayland",
+    "x11",
+] }
+futures = { workspace = true }
+hayro-syntax = { workspace = true }
+image = { workspace = true }
+include_dir = "0.7.4"
+kurbo = { workspace = true }
+notify-debouncer-full = { workspace = true }
+numeric-sort = { workspace = true }
+open = { workspace = true }
+palette = { workspace = true }
+parry2d-f64 = { workspace = true }
+piet = { workspace = true }
+resvg = { workspace = true }
+rfd = "0.18.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tempfile = { workspace = true }
+trash = "5.2"
+
+[dev-dependencies]
+usvg = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Performance",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[[bin]]
+name = "rnote"
+path = "src/main.rs"

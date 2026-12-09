@@ -101,6 +101,10 @@ impl PenHolder {
         }
     }
 
+    pub fn current_pen(&self) -> &Pen {
+        &self.current_pen
+    }
+
     pub fn current_pen_ref(&mut self) -> &Pen {
         &self.current_pen
     }
@@ -515,7 +519,7 @@ impl DrawableOnDoc for PenHolder {
     }
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

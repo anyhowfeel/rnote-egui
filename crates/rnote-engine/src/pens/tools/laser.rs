@@ -46,11 +46,11 @@ impl Default for LaserTool {
 impl LaserTool {
     const FULL_FADE_DURATION: Duration = Duration::from_secs(1);
 
-    const OUTER_STROKE_WIDTH: f64 = 6.0;
+    pub(super) const OUTER_STROKE_WIDTH: f64 = 6.0;
     const INNER_STROKE_WIDTH: f64 = 1.0;
 
     const INNER_STROKE_COLOR: piet::Color = color::GNOME_BRIGHTS[1];
-    const OUTER_STROKE_COLOR: piet::Color = color::GNOME_REDS[1];
+    pub(super) const OUTER_STROKE_COLOR: piet::Color = color::GNOME_REDS[1];
 
     const STYLE: piet::StrokeStyle = piet::StrokeStyle::new()
         .line_join(piet::LineJoin::Round)
@@ -61,14 +61,17 @@ impl LaserTool {
         self.stop_fade();
     }
 
-    pub fn extend_last_stroke(&mut self, progress: BuilderProgress<Segment>) {
+    pub fn extend_last_stroke(&mut self, progress: BuilderProgress<Segment>) -> Vec<Segment> {
         if let Some(last_stroke) = self.pen_paths.last_mut() {
             match progress {
-                BuilderProgress::InProgress => {}
+                BuilderProgress::InProgress => Vec::new(),
                 BuilderProgress::EmitContinue(segments) | BuilderProgress::Finished(segments) => {
-                    last_stroke.extend(segments);
+                    last_stroke.extend(segments.iter().copied());
+                    segments
                 }
-            };
+            }
+        } else {
+            Vec::new()
         }
     }
 
@@ -98,6 +101,12 @@ impl LaserTool {
         let event_result = match (&mut self.state, &event) {
             (ToolsState::Idle, PenEvent::Down { element, .. }) => {
                 self.add_new_stroke(*element);
+                let (r, g, b, a) = Self::OUTER_STROKE_COLOR.as_rgba8();
+                engine_view.store.emit_laser_started(
+                    *element,
+                    [r, g, b, a],
+                    Self::OUTER_STROKE_WIDTH as f32,
+                );
 
                 self.path_builder = Some(Box::new(PenPathCurvedBuilder::start(*element, now)));
                 self.state = ToolsState::Active;
@@ -117,7 +126,8 @@ impl LaserTool {
                 if let Some(builder) = &mut self.path_builder {
                     let builder_result = builder.handle_event(event, now, Constraints::default());
 
-                    self.extend_last_stroke(builder_result.progress);
+                    let segments = self.extend_last_stroke(builder_result.progress);
+                    engine_view.store.emit_laser_appended(segments);
                 }
 
                 EventResult {
@@ -130,7 +140,8 @@ impl LaserTool {
                 if let Some(builder) = &mut self.path_builder {
                     let builder_result = builder.handle_event(event, now, Constraints::default());
 
-                    self.extend_last_stroke(builder_result.progress);
+                    let segments = self.extend_last_stroke(builder_result.progress);
+                    engine_view.store.emit_laser_appended(segments);
                     self.start_fade(now);
 
                     engine_view.animation.claim_frame();
@@ -233,7 +244,7 @@ impl DrawableOnDoc for LaserTool {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

@@ -1,0 +1,34 @@
+# Builds Rnote from the checked-out source tree (CI sets RNOTE_SRC and pkgver).
+pkgname=rnote
+pkgver=${RNOTE_VERSION:-0.0.0}
+pkgrel=1
+pkgdesc='Sketch and take handwritten notes, with diagrams and live collaboration'
+arch=('x86_64')
+url='https://github.com/anyhowfeel/rnote-egui'
+license=('GPL-3.0-or-later')
+depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'mesa' 'vulkan-icd-loader' 'fontconfig' 'alsa-lib')
+makedepends=('rust' 'cargo' 'cmake' 'pkgconf' 'clang')
+options=('!lto')
+
+build() {
+  cd "$RNOTE_SRC"
+  export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_DEBUG=false
+  cargo build --release --locked -p rnote-egui --bin rnote --target-dir "$srcdir/target"
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/rnote" "$pkgdir/usr/bin/rnote"
+  install -Dm644 "$RNOTE_SRC/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$RNOTE_SRC/crates/rnote-egui/data/icons/application-rnote.ico" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/rnote.ico"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/rnote.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Rnote
+Comment=$pkgdesc
+Exec=rnote %f
+Icon=rnote
+Categories=Graphics;Office;
+MimeType=application/rnote;
+DESKTOP
+}

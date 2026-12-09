@@ -4,7 +4,7 @@ use super::{FileFormatLoader, FileFormatSaver, ToXmlAttributeValue, XmlLoadable,
 use p2d::math::Vector2;
 use roxmltree::{Node, NodeType};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Write;
 use tracing::{error, trace};
 
 /// The decimal places when serializing values.
@@ -20,10 +20,7 @@ fn compress_to_gzip(to_compress: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
 
 /// Decompress from gzip.
 fn decompress_from_gzip(compressed: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
-    let mut decoder = flate2::read::MultiGzDecoder::new(compressed);
-    let mut bytes: Vec<u8> = Vec::new();
-    decoder.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    super::decompress_gzip_capped(compressed, super::MAX_DECOMPRESSED_SIZE)
 }
 
 /// Represents a Xournal++ `.xopp` file.

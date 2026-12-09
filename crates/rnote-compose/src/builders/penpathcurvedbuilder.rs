@@ -110,7 +110,7 @@ impl Buildable for PenPathCurvedBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, _zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, _zoom: f64) {
         if self.buffer.len().saturating_sub(1) < self.i {
             return;
         }

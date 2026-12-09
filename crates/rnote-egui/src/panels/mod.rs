@@ -1,0 +1,17 @@
+pub mod actions;
+pub mod collab;
+pub mod diagram;
+pub mod dialogs;
+pub mod fileops;
+pub mod form;
+pub mod headerbar;
+pub mod labels;
+pub mod menus;
+pub mod model;
+pub mod overlays;
+pub mod penssidebar;
+pub mod settings;
+pub mod shortcuts;
+pub mod sidebar;
+pub mod workspace;
+pub mod workspacebrowser;

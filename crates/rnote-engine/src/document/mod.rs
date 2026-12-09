@@ -12,8 +12,7 @@ pub use layout::Layout;
 
 // Imports
 use self::background::PatternStyle;
-use crate::engine::EngineConfig;
-use crate::engine::snapshot::Snapshotable;
+use crate::utils::Snapshotable;
 use crate::{Camera, StrokeStore, WidgetFlags};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
@@ -336,16 +335,29 @@ impl Document {
         )
     }
 
+    /// The point of the background pattern closest to the position, if the pattern has points where
+    /// lines cross or dots are.
+    pub(crate) fn pattern_point(&self, pos: Vector2) -> Option<Vector2> {
+        let size = self.config.background.pattern_size;
+        match self.config.background.pattern {
+            PatternStyle::None | PatternStyle::Lines => None,
+            PatternStyle::Grid | PatternStyle::Dots => Some(snap_to_grid(pos, size)),
+            PatternStyle::IsometricGrid | PatternStyle::IsometricDots => {
+                Some(snap_to_isometric_pattern(pos, size[1]))
+            }
+        }
+    }
+
     /// Snap the position to the document and pattern grid when `snap_positions` is enabled.
     ///
     /// If not, the original coordinates are returned.
-    pub(crate) fn snap_position(&self, pos: Vector2, config: &EngineConfig) -> Vector2 {
+    pub(crate) fn snap_position(&self, pos: Vector2, snap_positions: bool) -> Vector2 {
         const DOCUMENT_SNAP_DIST: f64 = 10.;
         let doc_format_size = self.config.format.size();
         let pattern_size = self.config.background.pattern_size;
         let pattern_style = self.config.background.pattern;
 
-        if !config.snap_positions {
+        if !snap_positions {
             return pos;
         }
 

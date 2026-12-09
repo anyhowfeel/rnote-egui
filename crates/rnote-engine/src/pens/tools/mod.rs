@@ -42,6 +42,8 @@ pub struct Tools {
     laser_tool: LaserTool,
 }
 
+impl Tools {}
+
 impl PenBehaviour for Tools {
     fn init(&mut self, _engine_view: &EngineView) -> WidgetFlags {
         WidgetFlags::default()
@@ -96,7 +98,7 @@ impl DrawableOnDoc for Tools {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

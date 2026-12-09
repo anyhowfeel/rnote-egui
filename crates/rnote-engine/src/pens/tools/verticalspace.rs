@@ -115,7 +115,7 @@ impl VerticalSpaceTool {
                 } else {
                     engine_view.document.snap_position(
                         element.pos - Vector2::new(0., self.pos_y),
-                        engine_view.config,
+                        engine_view.config.snap_positions,
                     )[1]
                 };
 
@@ -243,7 +243,7 @@ impl DrawableOnDoc for VerticalSpaceTool {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

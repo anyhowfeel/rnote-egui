@@ -2,7 +2,6 @@
 use super::render_comp::RenderCompState;
 use super::{StrokeKey, StrokeStore};
 use crate::strokes::Stroke;
-use crate::strokes::content::GeneratedContentImages;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rnote_compose::shapes::Shapeable;
@@ -109,19 +108,13 @@ impl StrokeStore {
                 self.set_selected(new_key, true);
 
                 // duplicate and insert the render images of the old stroke to avoid flickering
-                if let Some(render_comp) = self.render_components.get(old_key) {
-                    let images = render_comp.images.clone();
-                    if let RenderCompState::ForViewport(viewport) = render_comp.state {
-                        self.replace_rendering_with_images(
-                            new_key,
-                            GeneratedContentImages::Partial { images, viewport },
-                        );
-                    } else if render_comp.state == RenderCompState::Complete {
-                        self.replace_rendering_with_images(
-                            new_key,
-                            GeneratedContentImages::Full(images),
-                        );
-                    }
+                if let Some(render_comp) = self.render_components.get(old_key).cloned()
+                    && matches!(
+                        render_comp.state,
+                        RenderCompState::ForViewport(_) | RenderCompState::Complete
+                    )
+                {
+                    self.render_components.insert(new_key, render_comp);
                 }
                 Some(new_key)
             })

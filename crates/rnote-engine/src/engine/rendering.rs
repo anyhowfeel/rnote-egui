@@ -1,89 +1,23 @@
 // Imports
-use crate::Image;
+use super::frame::{push_border, push_fill, rgba};
+use crate::drawable::DrawableOnDoc;
+use crate::engine::visual_debug;
+use crate::{Document, Image, engine_view};
 use crate::{Engine, WidgetFlags};
-use p2d::bounding_volume::Aabb;
+use kurbo::{Affine, Rect};
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use piet::RenderContext;
-use rnote_compose::color;
+use rnote_compose::ext::AabbExt;
+use rnote_compose::{SplitOrder, color};
+use rnote_frame::{Blend, Command, Frame, Texture};
+use std::sync::LazyLock;
 use tracing::error;
 
 impl Engine {
     /// Update the background rendering for the current viewport.
-    ///
-    /// If the background pattern or zoom has changed, the background pattern needs to be regenerated first.
     pub fn update_background_rendering_current_viewport(&mut self) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
-
-        #[cfg(feature = "ui")]
-        {
-            use crate::ext::GrapheneRectExt;
-            use gtk4::{graphene, gsk, prelude::*};
-            use rnote_compose::SplitOrder;
-            use rnote_compose::ext::AabbExt;
-
-            let viewport = self.camera.viewport();
-            let mut rendernodes: Vec<gsk::RenderNode> = vec![];
-
-            if let Some(image) = &self.background_tile_image {
-                // Only create the texture once, it is expensive
-                let new_texture = match image.to_memtexture() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        error!(
-                            "Failed to generate memory-texture of background tile image, Err: {e:?}"
-                        );
-                        return widget_flags;
-                    }
-                };
-
-                for split_bounds in viewport.split_extended_origin_aligned(
-                    self.document.config.background.tile_size(),
-                    SplitOrder::default(),
-                ) {
-                    rendernodes.push(
-                        gsk::TextureNode::new(
-                            &new_texture,
-                            &graphene::Rect::from_p2d_aabb(split_bounds),
-                        )
-                        .upcast(),
-                    );
-                }
-            }
-
-            self.background_rendernodes = rendernodes;
-        }
-
-        #[cfg(feature = "ui")]
-        {
-            use crate::ext::GrapheneRectExt;
-            use gtk4::{graphene, gsk, prelude::*};
-
-            let total_zoom = self.camera.total_zoom();
-
-            if let Some(image) = &self.origin_indicator_image {
-                // Only create the texture once, it is expensive
-                let new_texture = match image.to_memtexture() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        error!(
-                            "Failed to generate memory-texture of origin indicator image, Err: {e:?}"
-                        );
-                        return widget_flags;
-                    }
-                };
-
-                self.origin_indicator_rendernode = Some(
-                    gsk::TextureNode::new(
-                        &new_texture,
-                        &graphene::Rect::from_p2d_aabb(
-                            origin_indicator_bounds().scaled(Vector2::splat(1.0 / total_zoom)),
-                        ),
-                    )
-                    .upcast(),
-                );
-            }
-        }
-
         widget_flags.redraw = true;
         widget_flags
     }
@@ -113,13 +47,8 @@ impl Engine {
     pub fn clear_rendering(&mut self) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
         self.store.clear_rendering();
-        self.background_tile_image.take();
-        self.origin_indicator_image.take();
-        #[cfg(feature = "ui")]
-        {
-            self.background_rendernodes.clear();
-            self.origin_indicator_rendernode.take();
-        }
+        self.background_tile_texture.take();
+        self.origin_indicator_texture.take();
         widget_flags.redraw = true;
         widget_flags
     }
@@ -130,9 +59,15 @@ impl Engine {
         let image_scale = self.camera.image_scale();
         let scale_factor = self.camera.scale_factor();
 
-        match self.document.config.background.gen_tile_image(image_scale) {
-            Ok(image) => {
-                self.background_tile_image = Some(image);
+        match self
+            .document
+            .config
+            .background
+            .gen_tile_image(image_scale)
+            .and_then(|image| image.to_texture())
+        {
+            Ok(texture) => {
+                self.background_tile_texture = Some(texture);
             }
             Err(e) => {
                 error!("Regenerating background tile image failed, Err: {e:?}");
@@ -140,9 +75,9 @@ impl Engine {
             }
         }
 
-        match gen_origin_indicator_image(scale_factor) {
-            Ok(image) => {
-                self.origin_indicator_image = Some(image);
+        match gen_origin_indicator_image(scale_factor).and_then(|image| image.to_texture()) {
+            Ok(texture) => {
+                self.origin_indicator_texture = Some(texture);
             }
             Err(e) => {
                 error!("Regenerating origin indicator image failed, Err: {e:?}");
@@ -156,220 +91,216 @@ impl Engine {
         widget_flags
     }
 
-    /// Draws the entire engine (doc, pens, strokes, selection, ..) to a GTK snapshot.
-    #[cfg(feature = "ui")]
-    pub fn draw_to_gtk_snapshot(
-        &self,
-        snapshot: &gtk4::Snapshot,
-        surface_bounds: p2d::bounding_volume::Aabb,
-    ) -> anyhow::Result<()> {
-        use crate::engine::visual_debug;
-        use crate::engine_view;
-        use crate::{drawable::DrawableOnDoc, ext::GrapheneRectExt};
-        use gtk4::{graphene, prelude::*};
-
+    /// Renders the entire engine (doc, pens, strokes, selection, ..) into a frame in surface coordinates.
+    ///
+    /// `surface_bounds` are the bounds of the canvas surface.
+    pub fn render_frame(&self, surface_bounds: Aabb) -> Frame {
+        let mut frame = Frame::default();
+        // Snap the camera offset to physical pixels so 1:1 stroke textures don't land on
+        // fractional pixels and get bilinearly blurred by the GPU sampler.
+        let scale_factor = self.camera.scale_factor();
+        let snapped_offset = (self.camera.offset() * scale_factor).round() / scale_factor;
+        let transform = Affine::translate((-snapped_offset.x, -snapped_offset.y))
+            * Affine::scale(self.camera.total_zoom());
         let doc_bounds = self.document.bounds();
-        let viewport = self.camera.viewport();
-        let camera_transform = self.camera.transform_for_gtk_snapshot();
 
-        snapshot.save();
-        snapshot.transform(Some(&camera_transform));
+        self.push_document_shadow(&mut frame, transform);
 
-        self.draw_document_shadow_to_gtk_snapshot(snapshot);
+        frame.push(Command::PushClip(
+            self.camera.transform_bounds(doc_bounds).to_kurbo_rect(),
+        ));
+        self.push_background(&mut frame, transform);
+        self.push_format_borders(&mut frame, transform);
 
         let (non_highlighter_keys, highlighter_keys) = self
             .store
-            .stroke_keys_as_rendered_intersecting_bounds_partitioned(viewport);
-
-        // push clip
-        snapshot.push_clip(&graphene::Rect::from_p2d_aabb(doc_bounds));
-
-        // push blend mode for each highlighter stroke
-        for _ in highlighter_keys.iter() {
-            snapshot.push_blend(gtk4::gsk::BlendMode::Multiply);
+            .stroke_keys_as_rendered_intersecting_bounds_partitioned(self.camera.viewport());
+        for key in non_highlighter_keys {
+            self.store
+                .push_stroke_key_to_frame(&mut frame, key, transform, Blend::SourceOver);
         }
-
-        self.draw_background_to_gtk_snapshot(snapshot)?;
-        self.draw_format_borders_to_gtk_snapshot(snapshot)?;
-
-        // bottom image in blend (regular content)
-        for &key in non_highlighter_keys.iter() {
-            self.store.draw_stroke_key_to_gtk_snapshot(snapshot, key);
+        for key in highlighter_keys {
+            self.store
+                .push_stroke_key_to_frame(&mut frame, key, transform, Blend::Multiply);
         }
+        frame.push(Command::PopClip);
 
-        // top image in blend (highlighter layer)
-        for &key in highlighter_keys.iter() {
-            // pop blend bottom image
-            snapshot.pop();
+        self.push_origin_indicator(&mut frame, transform);
 
-            self.store.draw_stroke_key_to_gtk_snapshot(snapshot, key);
-
-            // pop blend top image
-            snapshot.pop();
+        if let Err(e) = self
+            .penholder
+            .draw_on_doc_to_frame(&mut frame, &engine_view!(self))
+        {
+            error!("Drawing the pens on the frame failed, Err: {e:?}");
         }
-
-        // pop clip
-        snapshot.pop();
-
-        self.draw_origin_indicator_to_gtk_snapshot(snapshot)?;
-
-        snapshot.restore();
-        /*
-               let cairo_cx = snapshot.append_cairo(&graphene::Rect::from_p2d_aabb(surface_bounds));
-               let mut piet_cx = piet_cairo::CairoRenderContext::new(&cairo_cx);
-               piet_cx.transform(self.camera.transform().to_kurbo());
-               self.store.draw_strokes_immediate(
-                   &mut piet_cx,
-                   doc_bounds,
-                   viewport,
-                   self.camera.image_scale(),
-               );
-        */
-        self.penholder
-            .draw_on_doc_to_gtk_snapshot(snapshot, &engine_view!(self))?;
 
         if self.config.read().visual_debug {
-            snapshot.save();
-            snapshot.transform(Some(&camera_transform));
-            visual_debug::draw_stroke_debug_to_gtk_snapshot(snapshot, self, surface_bounds)?;
-            snapshot.restore();
-
-            visual_debug::draw_statistics_to_gtk_snapshot(snapshot, self, surface_bounds)?;
+            visual_debug::push_stroke_debug(&mut frame, self, transform);
+            if let Err(e) = visual_debug::push_statistics(&mut frame, self, surface_bounds) {
+                error!("Drawing the visual debug statistics failed, Err: {e:?}");
+            }
         }
 
-        Ok(())
+        frame
     }
 
-    #[cfg(feature = "ui")]
-    fn draw_document_shadow_to_gtk_snapshot(&self, snapshot: &gtk4::Snapshot) {
-        use crate::Document;
-        use crate::ext::{GdkRGBAExt, GrapheneRectExt};
-        use gtk4::{gdk, graphene, gsk, prelude::*};
+    /// Pushes the blurred outset shadow of the document as nine slices of two cached textures.
+    fn push_document_shadow(&self, frame: &mut Frame, transform: Affine) {
+        let Some(textures) = &*SHADOW_TEXTURES else {
+            return;
+        };
+        let Rect { x0, y0, x1, y1 } = self
+            .document
+            .bounds()
+            .translate(Document::SHADOW_OFFSET)
+            .to_kurbo_rect();
+        let e = SHADOW_EXTENT.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+        let mirror_x = Affine::new([-1.0, 0.0, 0.0, 1.0, x0 + x1, 0.0]);
+        let mirror_y = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, y0 + y1]);
+        let transpose = Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
 
-        let shadow_width = Document::SHADOW_WIDTH;
-        let shadow_offset = Document::SHADOW_OFFSET;
-        let doc_bounds = self.document.bounds();
-
-        let corner_radius =
-            graphene::Size::new(shadow_width as f32 * 0.25, shadow_width as f32 * 0.25);
-
-        let rounded_rect = gsk::RoundedRect::new(
-            graphene::Rect::from_p2d_aabb(doc_bounds),
-            corner_radius,
-            corner_radius,
-            corner_radius,
-            corner_radius,
-        );
-
-        snapshot.append_outset_shadow(
-            &rounded_rect,
-            &gdk::RGBA::from_compose_color(Document::SHADOW_COLOR),
-            shadow_offset[0] as f32,
-            shadow_offset[1] as f32,
-            0.0,
-            (shadow_width) as f32,
-        );
+        let corner = Rect::new(x0 - e, y0 - e, x0 + e, y0 + e);
+        let top_edge = Rect::new(x0 + e, y0 - e, x1 - e, y0 + e);
+        let left_edge_transposed = Rect::new(y0 + e, x0 - e, y1 - e, x0 + e);
+        for (texture, rect, placement) in [
+            (&textures.corner, corner, Affine::IDENTITY),
+            (&textures.corner, corner, mirror_x),
+            (&textures.corner, corner, mirror_y),
+            (&textures.corner, corner, mirror_x * mirror_y),
+            (&textures.edge, top_edge, Affine::IDENTITY),
+            (&textures.edge, top_edge, mirror_y),
+            (&textures.edge, left_edge_transposed, transpose),
+            (&textures.edge, left_edge_transposed, mirror_x * transpose),
+        ] {
+            frame.push(Command::Texture {
+                texture: texture.clone(),
+                rect,
+                transform: transform * placement,
+                blend: Blend::SourceOver,
+            });
+        }
+        frame.push(Command::Fill {
+            rect: Rect::new(x0 + e, y0 + e, x1 - e, y1 - e),
+            transform,
+            color: rgba(Document::SHADOW_COLOR),
+        });
     }
 
-    #[cfg(feature = "ui")]
-    fn draw_background_to_gtk_snapshot(&self, snapshot: &gtk4::Snapshot) -> anyhow::Result<()> {
-        use crate::ext::{GdkRGBAExt, GrapheneRectExt};
-        use gtk4::{gdk, graphene, gsk, prelude::*};
-
-        let doc_bounds = self.document.bounds();
-
-        snapshot.push_clip(&graphene::Rect::from_p2d_aabb(doc_bounds));
-
+    fn push_background(&self, frame: &mut Frame, transform: Affine) {
         // Fill with background color just in case there is any space left between the tiles
-        snapshot.append_node(
-            gsk::ColorNode::new(
-                &gdk::RGBA::from_compose_color(self.document.config.background.color),
-                //&gdk::RGBA::RED,
-                &graphene::Rect::from_p2d_aabb(doc_bounds),
-            )
-            .upcast(),
+        push_fill(
+            frame,
+            self.document.bounds(),
+            transform,
+            self.document.config.background.color,
         );
 
-        for r in self.background_rendernodes.iter() {
-            snapshot.append_node(r);
-        }
-
-        snapshot.pop();
-        Ok(())
-    }
-
-    #[cfg(feature = "ui")]
-    fn draw_format_borders_to_gtk_snapshot(&self, snapshot: &gtk4::Snapshot) -> anyhow::Result<()> {
-        use crate::ext::{GdkRGBAExt, GrapheneRectExt};
-        use gtk4::{gdk, graphene, gsk, prelude::*};
-        use p2d::bounding_volume::BoundingVolume;
-        use rnote_compose::SplitOrder;
-        use rnote_compose::ext::AabbExt;
-
-        if self.document.config.format.show_borders {
-            let total_zoom = self.camera.total_zoom();
-            let border_width = 1.0 / total_zoom;
-            let viewport = self.camera.viewport();
-            let doc_bounds = self.document.bounds();
-
-            snapshot.push_clip(&graphene::Rect::from_p2d_aabb(doc_bounds.loosened(2.0)));
-
-            for page_bounds in doc_bounds.split_extended_origin_aligned(
-                self.document.config.format.size(),
+        if let Some(texture) = &self.background_tile_texture {
+            for tile_bounds in self.camera.viewport().split_extended_origin_aligned(
+                self.document.config.background.tile_size(),
                 SplitOrder::default(),
             ) {
-                if !page_bounds.intersects(&viewport) {
-                    continue;
-                }
-
-                let rounded_rect = gsk::RoundedRect::new(
-                    graphene::Rect::from_p2d_aabb(page_bounds),
-                    graphene::Size::zero(),
-                    graphene::Size::zero(),
-                    graphene::Size::zero(),
-                    graphene::Size::zero(),
-                );
-
-                snapshot.append_border(
-                    &rounded_rect,
-                    &[
-                        border_width as f32,
-                        border_width as f32,
-                        border_width as f32,
-                        border_width as f32,
-                    ],
-                    &[
-                        gdk::RGBA::from_compose_color(self.document.config.format.border_color),
-                        gdk::RGBA::from_compose_color(self.document.config.format.border_color),
-                        gdk::RGBA::from_compose_color(self.document.config.format.border_color),
-                        gdk::RGBA::from_compose_color(self.document.config.format.border_color),
-                    ],
-                )
+                frame.push(Command::Texture {
+                    texture: texture.clone(),
+                    rect: tile_bounds.to_kurbo_rect(),
+                    transform,
+                    blend: Blend::SourceOver,
+                });
             }
-
-            snapshot.pop();
         }
+    }
 
-        Ok(())
+    fn push_format_borders(&self, frame: &mut Frame, transform: Affine) {
+        if !self.document.config.format.show_borders {
+            return;
+        }
+        let border_width = 1.0 / self.camera.total_zoom();
+        let viewport = self.camera.viewport();
+
+        for page_bounds in self.document.bounds().split_extended_origin_aligned(
+            self.document.config.format.size(),
+            SplitOrder::default(),
+        ) {
+            if page_bounds.intersects(&viewport) {
+                push_border(
+                    frame,
+                    page_bounds,
+                    border_width,
+                    transform,
+                    self.document.config.format.border_color,
+                );
+            }
+        }
     }
 
     /// Draw the document origin indicator cross.
-    #[cfg(feature = "ui")]
-    fn draw_origin_indicator_to_gtk_snapshot(
-        &self,
-        snapshot: &gtk4::Snapshot,
-    ) -> anyhow::Result<()> {
-        use gtk4::prelude::*;
-
-        if self.document.config.format.show_origin_indicator
-            && let Some(r) = &self.origin_indicator_rendernode
-        {
-            snapshot.append_node(r);
+    fn push_origin_indicator(&self, frame: &mut Frame, transform: Affine) {
+        if !self.document.config.format.show_origin_indicator {
+            return;
         }
-
-        Ok(())
+        if let Some(texture) = &self.origin_indicator_texture {
+            frame.push(Command::Texture {
+                texture: texture.clone(),
+                rect: origin_indicator_bounds()
+                    .scaled(Vector2::splat(1.0 / self.camera.total_zoom()))
+                    .to_kurbo_rect(),
+                transform,
+                blend: Blend::SourceOver,
+            });
+        }
     }
 }
+
+/// How far the document shadow reaches out from (and fades in inside) the shadow rect, about 3 sigma.
+const SHADOW_EXTENT: f64 = Document::SHADOW_WIDTH * 1.5;
+/// Texture pixels per document unit; the blur is smooth enough to be magnified.
+const SHADOW_TEXTURE_SCALE: f64 = 2.0;
+
+/// The top left corner and a vertical strip across the top edge of the document shadow.
+struct ShadowTextures {
+    corner: Texture,
+    edge: Texture,
+}
+
+static SHADOW_TEXTURES: LazyLock<Option<ShadowTextures>> = LazyLock::new(|| {
+    // Like the GTK outset shadow, whose blur radius is twice the standard deviation.
+    let blur_radius = Document::SHADOW_WIDTH * std::f64::consts::FRAC_1_SQRT_2;
+    let size = (2.0 * SHADOW_EXTENT * SHADOW_TEXTURE_SCALE).ceil() as u32;
+    // A rect big enough that its far edges don't fade the slices, which span `SHADOW_EXTENT` around the near edges.
+    let rect = kurbo::Rect::new(0.0, 0.0, 3.0 * SHADOW_EXTENT, 3.0 * SHADOW_EXTENT);
+    let render = |width, offset: kurbo::Vec2| -> anyhow::Result<Texture> {
+        let pixels = rnote_render::render_raster(
+            width,
+            size,
+            Affine::scale(SHADOW_TEXTURE_SCALE) * Affine::translate(offset),
+            |cx| {
+                cx.blurred_rect(
+                    rect,
+                    blur_radius,
+                    &piet::Color::from(Document::SHADOW_COLOR),
+                );
+                Ok(())
+            },
+        )?;
+        Ok(Texture::new(
+            pixels.width,
+            pixels.height,
+            pixels.data.into(),
+        ))
+    };
+    let textures = || -> anyhow::Result<ShadowTextures> {
+        Ok(ShadowTextures {
+            corner: render(size, kurbo::Vec2::splat(SHADOW_EXTENT))?,
+            edge: render(
+                1,
+                kurbo::Vec2::new(0.5 / SHADOW_TEXTURE_SCALE - rect.center().x, SHADOW_EXTENT),
+            )?,
+        })
+    };
+    textures()
+        .inspect_err(|e| error!("Generating the document shadow textures failed, Err: {e:?}"))
+        .ok()
+});
 
 /// Origin indicator bounds in document coordinate space.
 fn origin_indicator_bounds() -> Aabb {

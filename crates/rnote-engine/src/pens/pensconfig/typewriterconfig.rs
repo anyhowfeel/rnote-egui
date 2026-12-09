@@ -14,7 +14,7 @@ pub struct TypewriterConfig {
 impl Default for TypewriterConfig {
     fn default() -> Self {
         Self {
-            text_style: TextStyle::default(),
+            text_style: Self::default_text_style(),
             text_width: Self::TEXT_WIDTH_DEFAULT,
         }
     }
@@ -22,6 +22,12 @@ impl Default for TypewriterConfig {
 
 impl TypewriterConfig {
     pub const TEXT_WIDTH_DEFAULT: f64 = 600.;
+
+    fn default_text_style() -> TextStyle {
+        let mut style = TextStyle::default();
+        style.font_family = String::from("sans-serif");
+        style
+    }
 
     pub fn text_width(&self) -> f64 {
         self.text_width

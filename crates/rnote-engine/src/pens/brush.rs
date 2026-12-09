@@ -1,6 +1,7 @@
 // Imports
 use super::PenBehaviour;
 use super::PenStyle;
+use super::brushgestures::{self, GestureTrack, Snapped};
 use super::pensconfig::brushconfig::BrushStyle;
 use crate::engine::{EngineView, EngineViewMut};
 use crate::store::StrokeKey;
@@ -27,7 +28,10 @@ enum BrushState {
         path_builder: Box<dyn Buildable<Emit = Segment>>,
         current_stroke_key: StrokeKey,
         preview_style: Style,
+        track: GestureTrack,
     },
+    /// The stroke was turned into a shape, which is resized until the pen is lifted.
+    Snapped(Snapped),
 }
 
 #[derive(Debug)]
@@ -76,13 +80,10 @@ impl PenBehaviour for Brush {
                         .bounds()
                         .loosened(Self::INPUT_OVERSHOOT),
                 ) {
-                    #[cfg(feature = "ui")]
-                    {
-                        if engine_view.config.pens_config.brush_config.style == BrushStyle::Marker {
-                            play_marker_sound(engine_view);
-                        } else {
-                            trigger_brush_sound(engine_view);
-                        }
+                    if engine_view.config.pens_config.brush_config.style == BrushStyle::Marker {
+                        play_marker_sound(engine_view);
+                    } else {
+                        trigger_brush_sound(engine_view);
                     }
 
                     engine_view
@@ -120,7 +121,9 @@ impl PenBehaviour for Brush {
                         ),
                         current_stroke_key,
                         preview_style,
+                        track: GestureTrack::new(element, now),
                     };
+                    engine_view.animation.claim_frame();
 
                     EventResult {
                         handled: true,
@@ -140,6 +143,14 @@ impl PenBehaviour for Brush {
                 propagate: EventPropagation::Proceed,
                 progress: PenProgress::Idle,
             },
+            (BrushState::Snapped(snapped), event) => {
+                let (event_result, wf) = snapped.handle_event(event, engine_view);
+                widget_flags |= wf;
+                if event_result.progress == PenProgress::Finished {
+                    self.state = BrushState::Idle;
+                }
+                event_result
+            }
             (
                 BrushState::Drawing {
                     current_stroke_key, ..
@@ -156,24 +167,9 @@ impl PenBehaviour for Brush {
                         .style_for_current_options();
                 }
 
-                // Finish up the last stroke
-                engine_view
-                    .store
-                    .update_geometry_for_stroke(*current_stroke_key);
-                engine_view.store.regenerate_rendering_for_stroke_threaded(
-                    engine_view.tasks_tx.clone(),
-                    *current_stroke_key,
-                    engine_view.camera.viewport(),
-                    engine_view.camera.image_scale(),
-                );
-                widget_flags |= engine_view
-                    .document
-                    .resize_autoexpand(engine_view.store, engine_view.camera);
+                widget_flags |= brushgestures::finish_stroke(*current_stroke_key, engine_view);
 
                 self.state = BrushState::Idle;
-
-                widget_flags |= engine_view.store.record(Instant::now());
-                widget_flags.store_modified = true;
 
                 EventResult {
                     handled: true,
@@ -185,10 +181,15 @@ impl PenBehaviour for Brush {
                 BrushState::Drawing {
                     path_builder,
                     current_stroke_key,
+                    track,
                     ..
                 },
                 pen_event,
             ) => {
+                if let PenEvent::Down { element, .. } | PenEvent::Up { element, .. } = &pen_event {
+                    track.add(*element, now, engine_view.camera.total_zoom());
+                    engine_view.animation.claim_frame();
+                }
                 let builder_result =
                     path_builder.handle_event(pen_event, now, Constraints::default());
                 let handled = builder_result.handled;
@@ -196,34 +197,24 @@ impl PenBehaviour for Brush {
 
                 let progress = match builder_result.progress {
                     BuilderProgress::InProgress => {
-                        #[cfg(feature = "ui")]
-                        {
-                            if engine_view.config.pens_config.brush_config.style
-                                != BrushStyle::Marker
-                            {
-                                trigger_brush_sound(engine_view);
-                            }
+                        if engine_view.config.pens_config.brush_config.style != BrushStyle::Marker {
+                            trigger_brush_sound(engine_view);
                         }
 
                         PenProgress::InProgress
                     }
                     BuilderProgress::EmitContinue(segments) => {
-                        #[cfg(feature = "ui")]
-                        {
-                            if engine_view.config.pens_config.brush_config.style
-                                != BrushStyle::Marker
-                            {
-                                trigger_brush_sound(engine_view);
-                            }
+                        if engine_view.config.pens_config.brush_config.style != BrushStyle::Marker {
+                            trigger_brush_sound(engine_view);
                         }
 
                         let n_segments = segments.len();
 
                         if n_segments != 0 {
-                            if let Some(Stroke::BrushStroke(brushstroke)) =
-                                engine_view.store.get_stroke_mut(*current_stroke_key)
+                            if engine_view
+                                .store
+                                .append_brush_segments(*current_stroke_key, segments)
                             {
-                                brushstroke.extend_w_segments(segments);
                                 widget_flags.store_modified = true;
                             }
 
@@ -242,10 +233,10 @@ impl PenBehaviour for Brush {
                         let n_segments = segments.len();
 
                         if n_segments != 0 {
-                            if let Some(Stroke::BrushStroke(brushstroke)) =
-                                engine_view.store.get_stroke_mut(*current_stroke_key)
+                            if engine_view
+                                .store
+                                .append_brush_segments(*current_stroke_key, segments)
                             {
-                                brushstroke.extend_w_segments(segments);
                                 widget_flags.store_modified = true;
                             }
 
@@ -258,34 +249,38 @@ impl PenBehaviour for Brush {
                             );
                         }
 
-                        if let Some(Stroke::BrushStroke(brushstroke)) =
-                            engine_view.store.get_stroke_mut(*current_stroke_key)
+                        let final_style = engine_view
+                            .config
+                            .pens_config
+                            .brush_config
+                            .style_for_current_options();
+                        let style_changed = engine_view
+                            .store
+                            .get_stroke_ref(*current_stroke_key)
+                            .is_some_and(|s| {
+                                matches!(
+                                    s,
+                                    Stroke::BrushStroke(b)
+                                        if serde_json::to_vec(&b.style).ok()
+                                            != serde_json::to_vec(&final_style).ok()
+                                )
+                            });
+                        if style_changed
+                            && let Some(Stroke::BrushStroke(brushstroke)) =
+                                engine_view.store.get_stroke_mut(*current_stroke_key)
                         {
-                            brushstroke.style = engine_view
-                                .config
-                                .pens_config
-                                .brush_config
-                                .style_for_current_options();
+                            brushstroke.style = final_style;
                         }
 
-                        // Finish up the last stroke
-                        engine_view
-                            .store
-                            .update_geometry_for_stroke(*current_stroke_key);
-                        engine_view.store.regenerate_rendering_for_stroke_threaded(
-                            engine_view.tasks_tx.clone(),
+                        widget_flags |=
+                            brushgestures::finish_stroke(*current_stroke_key, engine_view);
+                        widget_flags |= brushgestures::erase_if_scribbled(
+                            track,
                             *current_stroke_key,
-                            engine_view.camera.viewport(),
-                            engine_view.camera.image_scale(),
+                            engine_view,
                         );
-                        widget_flags |= engine_view
-                            .document
-                            .resize_autoexpand(engine_view.store, engine_view.camera);
 
                         self.state = BrushState::Idle;
-
-                        widget_flags |= engine_view.store.record(Instant::now());
-                        widget_flags.store_modified = true;
 
                         PenProgress::Finished
                     }
@@ -301,6 +296,34 @@ impl PenBehaviour for Brush {
 
         (event_result, widget_flags)
     }
+
+    fn handle_animation_frame(&mut self, engine_view: &mut EngineViewMut) {
+        let BrushState::Drawing {
+            current_stroke_key,
+            track,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        if !engine_view
+            .config
+            .pens_config
+            .brush_config
+            .shape_recognition
+        {
+            return;
+        }
+        if !track.hold_elapsed(Instant::now()) {
+            if track.awaiting_hold() {
+                engine_view.animation.claim_frame();
+            }
+            return;
+        }
+        if let Some(snapped) = brushgestures::snap(track, *current_stroke_key, engine_view) {
+            self.state = BrushState::Snapped(snapped);
+        }
+    }
 }
 
 impl DrawableOnDoc for Brush {
@@ -312,7 +335,7 @@ impl DrawableOnDoc for Brush {
             .style_for_current_options();
 
         match &self.state {
-            BrushState::Idle => None,
+            BrushState::Idle | BrushState::Snapped(_) => None,
             BrushState::Drawing { path_builder, .. } => {
                 path_builder.bounds(&style, engine_view.camera.zoom())
             }
@@ -321,13 +344,13 @@ impl DrawableOnDoc for Brush {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
         match &self.state {
-            BrushState::Idle => {}
+            BrushState::Idle | BrushState::Snapped(_) => {}
             BrushState::Drawing {
                 path_builder,
                 preview_style,
@@ -372,14 +395,12 @@ impl Brush {
     }
 }
 
-#[cfg(feature = "ui")]
 fn play_marker_sound(engine_view: &mut EngineViewMut) {
     if let Some(audioplayer) = engine_view.audioplayer {
         audioplayer.play_random_marker_sound();
     }
 }
 
-#[cfg(feature = "ui")]
 fn trigger_brush_sound(engine_view: &mut EngineViewMut) {
     if let Some(audioplayer) = engine_view.audioplayer.as_mut() {
         audioplayer.trigger_random_brush_sound();

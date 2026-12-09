@@ -4,6 +4,7 @@ use crate::fileformats::rnoteformat::RnoteFile;
 use crate::fileformats::{FileFormatSaver, xoppformat};
 use anyhow::Context;
 use futures::channel::oneshot;
+use p2d::bounding_volume::Aabb;
 use p2d::math::Vector2;
 use rayon::prelude::*;
 use rnote_compose::SplitOrder;
@@ -369,7 +370,7 @@ impl Engine {
     }
 
     pub fn extract_selection_content(&self) -> Option<StrokeContent> {
-        let selection_keys = self.store.selection_keys_as_rendered();
+        let selection_keys = self.store.selection_keys_w_connectors();
         if selection_keys.is_empty() {
             return None;
         }
@@ -452,73 +453,54 @@ impl Engine {
         title: String,
         doc_export_prefs_override: Option<DocExportPrefs>,
     ) -> oneshot::Receiver<anyhow::Result<Vec<u8>>> {
-        // PDF surface operates in points. 1 point == 1/72.0 inch
+        // Pdf pages are sized in points. 1 point == 1/72.0 inch
         const PT_IN_INCH: f64 = 72.0;
         let (oneshot_sender, oneshot_receiver) = oneshot::channel::<anyhow::Result<Vec<u8>>>();
         let doc_export_prefs =
             doc_export_prefs_override.unwrap_or(self.config.read().export_prefs.doc_export_prefs);
         let pages_content = self.extract_pages_content(doc_export_prefs.page_order);
         let format_size = self.document.config.format.size();
-        let format_dpi = self.document.config.format.dpi();
+        let page_size = format_size * (PT_IN_INCH / self.document.config.format.dpi());
 
         rayon::spawn(move || {
             let result = || -> anyhow::Result<Vec<u8>> {
-                let target_surface = cairo::PdfSurface::for_stream(
-                    format_size[0] * (PT_IN_INCH / format_dpi),
-                    format_size[1] * (PT_IN_INCH / format_dpi),
-                    Vec::<u8>::new(),
-                )
-                .context("Creating Pdf target surface failed.")?;
-
-                target_surface
-                    .set_metadata(cairo::PdfMetadata::Title, title.as_str())
-                    .context("Set pdf surface title metadata failed.")?;
-                target_surface
-                    .set_metadata(
-                        cairo::PdfMetadata::CreateDate,
-                        crate::utils::now_formatted_string().as_str(),
-                    )
-                    .context("Set pdf surface date metadata failed.")?;
-
-                // New scope to avoid errors when flushing
-                {
-                    let cairo_cx = cairo::Context::new(&target_surface)
-                        .context("Creating new cairo context for pdf target surface failed.")?;
-                    let mut scale_matrix = cairo::Matrix::identity();
-                    scale_matrix.scale(PT_IN_INCH / format_dpi, PT_IN_INCH / format_dpi);
-                    cairo_cx.transform(scale_matrix);
-
-                    for (i, page_content) in pages_content.into_iter().enumerate() {
-                        let Some(page_bounds) = page_content.bounds() else {
-                            continue;
-                        };
-                        cairo_cx.save()?;
-                        cairo_cx.translate(-page_bounds.mins[0], -page_bounds.mins[1]);
-                        page_content.draw_to_cairo(
-                            &cairo_cx,
-                            doc_export_prefs.with_background,
-                            doc_export_prefs.with_pattern,
-                            doc_export_prefs.optimize_printing,
-                            DocExportPrefs::MARGIN,
-                            Engine::STROKE_EXPORT_IMAGE_SCALE,
-                        )?;
-                        cairo_cx.show_page().map_err(|e| {
-                            anyhow::anyhow!(
-                                "Showing page failed while exporting page {i} as pdf, Err: {e:?}"
+                let pages_svgs = pages_content
+                    .into_par_iter()
+                    .filter_map(|page_content| {
+                        rnote_render::with_svg_text(|| {
+                            page_content.gen_svg(
+                                doc_export_prefs.with_background,
+                                doc_export_prefs.with_pattern,
+                                doc_export_prefs.optimize_printing,
+                                DocExportPrefs::MARGIN,
                             )
-                        })?;
-                        cairo_cx.restore()?;
-                    }
-                }
-                let data = *target_surface
-                    .finish_output_stream()
-                    .map_err(|e| anyhow::anyhow!("Finishing outputstream failed, Err: {e:?}"))?
-                    .downcast::<Vec<u8>>()
-                    .map_err(|e| {
-                        anyhow::anyhow!("Downcasting finished output stream failed, Err: {e:?}")
-                    })?;
+                        })
+                        .transpose()
+                    })
+                    .map(|svg| -> anyhow::Result<String> {
+                        // The generated Svg is extended by the margin, the page itself is shown in the viewbox.
+                        let page_viewbox = Aabb::new(
+                            Vector2::splat(DocExportPrefs::MARGIN),
+                            Vector2::splat(DocExportPrefs::MARGIN) + format_size,
+                        );
+                        Ok(rnote_compose::utils::add_xml_header(
+                            &rnote_compose::utils::wrap_svg_root(
+                                &svg?.svg_data,
+                                Some(Aabb::new(Vector2::ZERO, format_size)),
+                                Some(page_viewbox),
+                                false,
+                            ),
+                        ))
+                    })
+                    .collect::<anyhow::Result<Vec<String>>>()?;
 
-                Ok(data)
+                rnote_render::svg_pages_to_pdf(
+                    pages_svgs.iter().map(|svg| rnote_render::PdfPage {
+                        svg,
+                        size: kurbo::Size::new(page_size[0], page_size[1]),
+                    }),
+                    Some(&title),
+                )
             };
 
             if oneshot_sender.send(result()).is_err() {

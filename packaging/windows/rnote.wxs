@@ -1,0 +1,30 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Rnote" Manufacturer="The Rnote Authors" Version="$(Version)"
+           UpgradeCode="6f1c2a52-4b0e-4d8e-9a57-2f3d8c1b7e04" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Rnote is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="rnote.ico" SourceFile="crates/rnote-egui/data/icons/application-rnote.ico" />
+    <Property Id="ARPPRODUCTICON" Value="rnote.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Rnote">
+        <Component Id="MainExe" Guid="b3a9d7e1-5c42-4f0a-8e6b-1d9c0a4f7a22">
+          <File Id="RnoteExe" Source="target/release/rnote.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="0c8e4f66-91a3-4b7d-a2d5-7e5f3b9c1d38">
+        <Shortcut Id="RnoteShortcut" Name="Rnote" Target="[INSTALLFOLDER]rnote.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Rnote" Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

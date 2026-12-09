@@ -6,6 +6,7 @@ pub mod resize;
 pub mod shapestroke;
 pub mod stroke;
 pub mod textstroke;
+mod validate;
 pub mod vectorimage;
 
 // Re-exports

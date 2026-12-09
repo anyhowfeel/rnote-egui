@@ -111,7 +111,7 @@ impl Buildable for PenPathModeledBuilder {
         .map(|pp| pp.composed_bounds(style))
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, _zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, _zoom: f64) {
         cx.save().unwrap();
 
         let pen_path = PenPath::try_from_elements(

@@ -83,6 +83,7 @@ impl Default for SelectorState {
 #[derive(Clone, Debug)]
 pub struct Selector {
     pub(super) state: SelectorState,
+    pub(super) awaiting_up_to_finish: bool,
     pos: Option<Vector2>,
 }
 
@@ -90,6 +91,7 @@ impl Default for Selector {
     fn default() -> Self {
         Self {
             state: Default::default(),
+            awaiting_up_to_finish: false,
             pos: None,
         }
     }
@@ -307,7 +309,7 @@ impl DrawableOnDoc for Selector {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;

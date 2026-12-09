@@ -70,7 +70,7 @@ impl Buildable for LineBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
         let line = self.state_as_line();
         line.draw_composed(cx, style);

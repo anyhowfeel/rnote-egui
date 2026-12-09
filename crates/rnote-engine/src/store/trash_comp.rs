@@ -1,10 +1,12 @@
 // Imports
+use super::change::StrokeChange;
 use super::chrono_comp::StrokeLayer;
 use super::{StrokeKey, StrokeStore};
 use crate::WidgetFlags;
-use crate::strokes::{BrushStroke, Stroke};
+use crate::strokes::{BrushStroke, ShapeStroke, Stroke};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use rnote_compose::PenPath;
+use rnote_compose::penpath::Segment;
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -44,12 +46,23 @@ impl StrokeStore {
     }
 
     pub(crate) fn set_trashed(&mut self, key: StrokeKey, trash: bool) {
+        let mut changed = false;
         if let Some(trash_comp) = Arc::make_mut(&mut self.trash_components)
             .get_mut(key)
             .map(Arc::make_mut)
         {
-            trash_comp.trashed = trash;
+            if trash_comp.trashed != trash {
+                trash_comp.trashed = trash;
+                changed = true;
+            }
             self.update_chrono_to_last(key);
+        }
+        if changed {
+            self.push_change(if trash {
+                StrokeChange::Removed { key }
+            } else {
+                StrokeChange::Restored { key }
+            });
         }
     }
 
@@ -91,23 +104,7 @@ impl StrokeStore {
                 let mut trash_current_stroke = false;
 
                 if let Some(stroke) = self.stroke_components.get(key) {
-                    match stroke.as_ref() {
-                        Stroke::BrushStroke(_) | Stroke::ShapeStroke(_) => {
-                            // First check if eraser even intersects stroke bounds, avoiding unnecessary work
-                            if eraser_bounds.intersects(&stroke.bounds()) {
-                                for hitbox in stroke.hitboxes().into_iter() {
-                                    if eraser_bounds.intersects(&hitbox) {
-                                        trash_current_stroke = true;
-
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        // Ignore other strokes when trashing with the Eraser
-                        Stroke::TextStroke(_) | Stroke::VectorImage(_) | Stroke::BitmapImage(_) => {
-                        }
-                    }
+                    trash_current_stroke = stroke.is_erasable() && touches(stroke, eraser_bounds);
                 }
 
                 if trash_current_stroke {
@@ -151,84 +148,58 @@ impl StrokeStore {
 
                 let mut new_strokes = vec![];
                 let mut trash_current_stroke = false;
+                let mut edited_current_stroke = false;
                 let stroke_bounds = stroke.bounds();
 
                 match stroke {
                     Stroke::BrushStroke(brushstroke) => {
-                        if eraser_bounds.intersects(&stroke_bounds) {
-                            let mut split = Vec::new();
-
-                            let mut hits = brushstroke
-                                .path
-                                .hittest(&eraser_bounds, brushstroke.style.stroke_width() * 0.5)
-                                .into_iter();
-
-                            if let Some(first_hit) = hits.next() {
-                                let mut prev = first_hit;
-                                for hit in hits {
-                                    let split_slice = &brushstroke.path.segments[prev..hit];
-
-                                    // skip splits that don't have at least two segments (one's end as path start, one additional)
-                                    if split_slice.len() > 1 {
-                                        split.push(split_slice.to_vec());
-                                    }
-
-                                    prev = hit;
+                        if eraser_bounds.intersects(&stroke_bounds)
+                            && let Some(remains) = erase_path(&brushstroke.path, eraser_bounds)
+                        {
+                            new_strokes.extend(remains.detached.into_iter().map(|path| {
+                                let piece =
+                                    BrushStroke::from_penpath(path, brushstroke.style.clone());
+                                (Stroke::BrushStroke(piece), chrono_comp.layer)
+                            }));
+                            // Modify the original stroke at the end.
+                            match remains.leading {
+                                Some(path) => {
+                                    brushstroke.replace_path(path);
+                                    edited_current_stroke = true;
                                 }
-
-                                // Catch the last
-                                let last_split = &brushstroke.path.segments[prev..];
-                                if last_split.len() > 1 {
-                                    split.push(last_split.to_vec());
-                                }
-
-                                for next_split in split {
-                                    let mut next_split_iter = next_split.into_iter();
-                                    let next_start = next_split_iter.next().unwrap().end();
-
-                                    new_strokes.push((
-                                        Stroke::BrushStroke(BrushStroke::from_penpath(
-                                            PenPath::new_w_segments(next_start, next_split_iter),
-                                            brushstroke.style.clone(),
-                                        )),
-                                        chrono_comp.layer,
-                                    ));
-                                }
-
-                                let first_split = &brushstroke.path.segments[..first_hit];
-                                // Modify the original stroke at the end.
-                                // We keep the start, so we only need at least one segment
-                                if !first_split.is_empty() {
-                                    brushstroke.replace_path(PenPath::new_w_segments(
-                                        brushstroke.path.start,
-                                        first_split.to_vec(),
-                                    ));
-                                } else {
-                                    trash_current_stroke = true;
-                                }
-
-                                modified_keys.push(key);
+                                None => trash_current_stroke = true,
                             }
+                            modified_keys.push(key);
                         }
                     }
-                    Stroke::ShapeStroke(_) => {
-                        if eraser_bounds.intersects(&stroke_bounds) {
-                            for hitbox_elem in stroke.hitboxes().iter() {
-                                if eraser_bounds.intersects(hitbox_elem) {
-                                    trash_current_stroke = true;
-                                    modified_keys.push(key);
-                                }
-                            }
+                    Stroke::ShapeStroke(shapestroke) => {
+                        if eraser_bounds.intersects(&stroke_bounds)
+                            && let Some(pieces) = erase_shape(shapestroke, eraser_bounds)
+                        {
+                            new_strokes.extend(
+                                pieces
+                                    .into_iter()
+                                    .map(|piece| (Stroke::BrushStroke(piece), chrono_comp.layer)),
+                            );
+                            trash_current_stroke = true;
+                            modified_keys.push(key);
                         }
                     }
-                    // Ignore other strokes when trashing with the Eraser
-                    Stroke::TextStroke(_) | Stroke::VectorImage(_) | Stroke::BitmapImage(_) => {}
+                    // What can't be split is erased as a whole
+                    other => {
+                        if other.is_erasable() && touches(other, eraser_bounds) {
+                            trash_current_stroke = true;
+                            modified_keys.push(key);
+                        }
+                    }
                 }
 
                 if trash_current_stroke {
                     self.set_trashed(key, true);
                     widget_flags.store_modified = true;
                     widget_flags.resize = true;
+                } else if edited_current_stroke {
+                    self.push_change(StrokeChange::Edited { key });
                 }
 
                 new_strokes
@@ -248,5 +219,126 @@ impl StrokeStore {
         }
 
         (modified_keys, widget_flags)
+    }
+}
+
+/// Whether the circular eraser within the bounds reaches the stroke.
+fn touches(stroke: &Stroke, eraser_bounds: Aabb) -> bool {
+    // First check if the bounds intersect at all, avoiding unnecessary work
+    if !eraser_bounds.intersects(&stroke.bounds()) {
+        return false;
+    }
+    let center = eraser_bounds.center();
+    let radius = eraser_bounds.extents().min_element() * 0.5;
+    stroke
+        .hitboxes()
+        .into_iter()
+        .any(|hitbox| center.distance(center.clamp(hitbox.mins, hitbox.maxs)) <= radius)
+}
+
+/// What is left of a pen path after erasing a part of it.
+struct Remains {
+    /// The part which still begins where the path did.
+    leading: Option<PenPath>,
+    detached: Vec<PenPath>,
+}
+
+/// Removes the segments within the eraser. Returns [None] if the path is not touched.
+fn erase_path(path: &PenPath, eraser_bounds: Aabb) -> Option<Remains> {
+    let radius = eraser_bounds.extents().min_element() * 0.5;
+    let mut hits = path
+        .hittest_circle(eraser_bounds.center(), radius, 0.0)
+        .into_iter();
+    let first_hit = hits.next()?;
+
+    // The first segment of a detached part only provides its start, so it needs at least two
+    let detach = |segments: &[Segment]| match segments {
+        [first, rest @ ..] if !rest.is_empty() => {
+            Some(PenPath::new_w_segments(first.end(), rest.to_vec()))
+        }
+        _ => None,
+    };
+    let mut detached = Vec::new();
+    let mut previous = first_hit;
+    for hit in hits {
+        detached.extend(detach(&path.segments[previous..hit]));
+        previous = hit;
+    }
+    detached.extend(detach(&path.segments[previous..]));
+
+    // The leading part keeps the start, so a single segment suffices
+    let leading = (first_hit > 0)
+        .then(|| PenPath::new_w_segments(path.start, path.segments[..first_hit].to_vec()));
+    Some(Remains { leading, detached })
+}
+
+/// Shapes can't have gaps, so an erased shape turns into the pen strokes left of its outline.
+/// Returns [None] if the shape is not touched.
+fn erase_shape(shapestroke: &ShapeStroke, eraser_bounds: Aabb) -> Option<Vec<BrushStroke>> {
+    let outlines = shapestroke.outline_brushstrokes();
+    let remains = outlines
+        .iter()
+        .map(|outline| erase_path(&outline.path, eraser_bounds))
+        .collect::<Vec<_>>();
+    if remains.iter().all(Option::is_none) {
+        return None;
+    }
+    let pieces = outlines
+        .into_iter()
+        .zip(remains)
+        .flat_map(|(outline, remains)| match remains {
+            Some(remains) => remains
+                .leading
+                .into_iter()
+                .chain(remains.detached)
+                .map(|path| BrushStroke::from_penpath(path, outline.style.clone()))
+                .collect(),
+            None => vec![outline],
+        })
+        .collect();
+    Some(pieces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strokes::shapestroke::ShapeStroke;
+    use p2d::math::Vector2;
+    use rnote_compose::Style;
+    use rnote_compose::shapes::{Line, Shape};
+
+    #[test]
+    fn splitting_a_shape_only_erases_what_the_eraser_covers() {
+        let mut store = StrokeStore::default();
+        let line = Shape::Line(Line {
+            start: Vector2::new(0.0, 0.0),
+            end: Vector2::new(100.0, 0.0),
+        });
+        store.insert_stroke(
+            Stroke::ShapeStroke(ShapeStroke::new(line, Style::default())),
+            None,
+        );
+        let eraser = |x| Aabb::new(Vector2::new(x - 5.0, -5.0), Vector2::new(x + 5.0, 5.0));
+        let viewport = Aabb::new(Vector2::splat(-500.0), Vector2::splat(500.0));
+
+        let (untouched, _) = store.split_colliding_strokes(eraser(500.0), viewport);
+        assert!(untouched.is_empty());
+        let _ = store.split_colliding_strokes(eraser(50.0), viewport);
+
+        let keys = store.stroke_keys_as_rendered();
+        let mut spans = store
+            .get_strokes_ref(&keys)
+            .iter()
+            .map(|stroke| match stroke {
+                Stroke::BrushStroke(brush) => brush.path.bounds(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .map(|bounds| (bounds.mins.x, bounds.maxs.x))
+            .collect::<Vec<_>>();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let [left, right] = spans[..] else {
+            panic!("expected two pieces, got {spans:?}");
+        };
+        assert!(left.0 < 1.0 && left.1 < 50.0 && right.0 > 50.0 && right.1 > 99.0);
     }
 }

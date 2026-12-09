@@ -1,21 +1,9 @@
 // Imports
-use crate::image::{Image, ImageMemoryFormat, convert_image_bgra_to_rgba};
-use anyhow::Context;
-use once_cell::sync::Lazy;
+use crate::image::Image;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
-use piet::RenderContext;
 use rnote_compose::ext::AabbExt;
-use rnote_compose::shapes::Rectangle;
-use std::sync::Arc;
-use svg::Node;
-
-/// Usvg font database
-pub static USVG_FONTDB: Lazy<Arc<usvg::fontdb::Database>> = Lazy::new(|| {
-    let mut db = usvg::fontdb::Database::new();
-    db.load_system_fonts();
-    Arc::new(db)
-});
+use rnote_render::RenderCx;
 
 /// A Svg image.
 #[derive(Debug, Clone)]
@@ -74,13 +62,7 @@ impl Svg {
             false,
         );
 
-        let usvg_tree = usvg::Tree::from_str(
-            &svg_data_wrapped,
-            &usvg::Options {
-                fontdb: Arc::clone(&USVG_FONTDB),
-                ..Default::default()
-            },
-        )?;
+        let usvg_tree = rnote_render::parse_svg(&svg_data_wrapped)?;
 
         // usvg writes a complete document, but Svg.svg_data is a fragment
         self.svg_data = rnote_compose::utils::remove_svg_root(&usvg_tree.to_string(&xml_options));
@@ -89,165 +71,49 @@ impl Svg {
         Ok(())
     }
 
-    /// Generate an Svg through cairo's SvgSurface.
-    pub fn gen_with_cairo<F>(draw_func: F, mut bounds: Aabb) -> anyhow::Result<Self>
+    /// Generate an Svg with a provided closure that draws onto a [RenderCx].
+    pub fn gen_with_piet<F>(draw_func: F, mut bounds: Aabb) -> anyhow::Result<Self>
     where
-        F: FnOnce(&cairo::Context) -> anyhow::Result<()>,
+        F: FnOnce(&mut RenderCx) -> anyhow::Result<()>,
     {
         bounds.ensure_positive();
         bounds.assert_valid()?;
 
-        let width = bounds.extents()[0];
-        let height = bounds.extents()[1];
-        let mut svg_surface =
-            cairo::SvgSurface::for_stream(width, height, Vec::new()).map_err(|e| {
-                anyhow::anyhow!(
-                    "Creating svg surface with dimensions ({width}, {height}) failed, Err: {e:?}"
-                )
-            })?;
-        svg_surface.set_document_unit(cairo::SvgUnit::Px);
-
-        {
-            let cairo_cx = cairo::Context::new(&svg_surface)?;
-            // cairo only draws elements with positive coordinates, so we need to translate the content here
-            cairo_cx.translate(-bounds.mins[0], -bounds.mins[1]);
-            // apply the draw function
-            draw_func(&cairo_cx)?;
-        }
-
-        let content = String::from_utf8(
-            *svg_surface
-                .finish_output_stream()
-                .map_err(|e| {
-                    anyhow::anyhow!("Finishing Svg surface output stream failed, Err: {e:?}")
-                })?
-                .downcast::<Vec<u8>>()
-                .map_err(|e| {
-                    anyhow::anyhow!("Downcasting Svg surface content failed, Err: {e:?}")
-                })?,
-        )?;
-        let svg_data = rnote_compose::utils::remove_xml_header(&content);
-        let mut group = svg::node::element::Group::new().add(svg::node::Blob::new(svg_data));
-        // translate the content back to it's original position
-        group.assign(
-            "transform",
-            format!("translate({} {})", bounds.mins[0], bounds.mins[1]),
-        );
-
         Ok(Self {
-            svg_data: rnote_compose::utils::svg_node_to_string(&group)?,
+            svg_data: rnote_render::render_svg(draw_func)?,
             bounds,
         })
     }
 
-    /// Generate an Svg with piet, using the `piet_cairo` backend and cairo's SvgSurface.
-    ///
-    /// This might be preferable to the `piet_svg` backend, because especially text alignment and sizes can be different
-    /// with it.
-    pub fn gen_with_piet_cairo_backend<F>(draw_func: F, bounds: Aabb) -> anyhow::Result<Self>
-    where
-        F: FnOnce(&mut piet_cairo::CairoRenderContext) -> anyhow::Result<()>,
-    {
-        let cairo_draw_fn = |cairo_cx: &cairo::Context| {
-            let mut piet_cx = piet_cairo::CairoRenderContext::new(cairo_cx);
-            // Apply the draw function
-            draw_func(&mut piet_cx)?;
-            piet_cx
-                .finish()
-                .map_err(|e| anyhow::anyhow!("finishing piet context failed, Err: {e:?}"))
-        };
+    /// Clips the content to the given bounds.
+    pub fn clipped(self, clip_bounds: Aabb) -> anyhow::Result<Self> {
+        let id = format!("clip-{}", rnote_compose::utils::svg_random_id_prefix());
+        let clip_path = svg::node::element::ClipPath::new()
+            .set("id", id.as_str())
+            .add(
+                svg::node::element::Rectangle::new()
+                    .set("x", clip_bounds.mins[0])
+                    .set("y", clip_bounds.mins[1])
+                    .set("width", clip_bounds.extents()[0])
+                    .set("height", clip_bounds.extents()[1]),
+            );
+        let group = svg::node::element::Group::new()
+            .set("clip-path", format!("url(#{id})"))
+            .add(svg::node::Blob::new(self.svg_data));
 
-        Self::gen_with_cairo(cairo_draw_fn, bounds)
-    }
-
-    pub fn draw_to_cairo(&self, cx: &cairo::Context) -> anyhow::Result<()> {
-        let svg_data = self.to_document();
-        let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(svg_data.as_bytes()));
-        let handle = rsvg::Loader::new()
-            .with_unlimited_size(true)
-            .read_stream(&stream, None::<&gio::File>, None::<&gio::Cancellable>)
-            .context("reading stream to rsvg loader failed.")?;
-        let renderer = rsvg::CairoRenderer::new(&handle);
-        renderer
-            .render_document(
-                cx,
-                &cairo::Rectangle::new(
-                    self.bounds.mins[0],
-                    self.bounds.mins[1],
-                    self.bounds.extents()[0],
-                    self.bounds.extents()[1],
-                ),
-            )
-            .map_err(|e| anyhow::anyhow!("rendering rsvg document failed, Err: {e:?}"))?;
-        Ok(())
+        Ok(Self {
+            svg_data: rnote_compose::utils::svg_node_to_string(&clip_path)?
+                + &rnote_compose::utils::svg_node_to_string(&group)?,
+            bounds: self
+                .bounds
+                .intersection(&clip_bounds)
+                .unwrap_or(clip_bounds),
+        })
     }
 
     /// Generate an image from an Svg.
-    ///
-    /// Using rsvg for rendering.
     pub fn gen_image(&self, image_scale: f64) -> Result<Image, anyhow::Error> {
-        let svg_data = self.to_document();
-        let width_scaled = (self.bounds.extents()[0] * image_scale).round() as u32;
-        let height_scaled = (self.bounds.extents()[1] * image_scale).round() as u32;
-
-        let mut surface = cairo::ImageSurface::create(
-                cairo::Format::ARgb32,
-                width_scaled as i32,
-                height_scaled as i32,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "creating ImageSurface with dimensions ({width_scaled}, {height_scaled}) failed, Err: {e:?}"
-                )
-            })?;
-
-        // Context in new scope, else accessing the surface data fails with a borrow error
-        {
-            let cx =
-                cairo::Context::new(&surface).context("creating new cairo::Context failed.")?;
-            cx.scale(image_scale, image_scale);
-            cx.translate(-self.bounds.mins[0], -self.bounds.mins[1]);
-
-            let stream =
-                gio::MemoryInputStream::from_bytes(&glib::Bytes::from(svg_data.as_bytes()));
-
-            let handle = rsvg::Loader::new()
-                .with_unlimited_size(true)
-                .read_stream::<gio::MemoryInputStream, gio::File, gio::Cancellable>(
-                    &stream, None, None,
-                )
-                .context("read stream to rsvg loader failed.")?;
-
-            let renderer = rsvg::CairoRenderer::new(&handle);
-            renderer
-                .render_document(
-                    &cx,
-                    &cairo::Rectangle::new(
-                        self.bounds.mins[0],
-                        self.bounds.mins[1],
-                        self.bounds.extents()[0],
-                        self.bounds.extents()[1],
-                    ),
-                )
-                .map_err(|e| anyhow::anyhow!("rendering rsvg document failed, Err: {e:?}"))?;
-        }
-
-        let data = surface
-            .data()
-            .map_err(|e| anyhow::anyhow!("accessing imagesurface data failed, Err: {e:?}"))?
-            .to_vec();
-
-        Ok(Image {
-            data: glib::Bytes::from_owned(convert_image_bgra_to_rgba(
-                width_scaled,
-                height_scaled,
-                data,
-            )),
-            rectangle: Rectangle::from_p2d_aabb(self.bounds),
-            pixel_width: width_scaled,
-            pixel_height: height_scaled,
-            // cairo renders to bgra8-premultiplied, but we convert it to rgba8-premultiplied
-            memory_format: ImageMemoryFormat::R8g8b8a8Premultiplied,
-        })
+        let pixels = rnote_render::rasterize_svg(&self.to_document(), image_scale)?;
+        Ok(Image::from_pixels(pixels, self.bounds))
     }
 }

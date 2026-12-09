@@ -70,7 +70,7 @@ impl Buildable for CoordSystem2DBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
 
         for line in self.state_as_lines() {

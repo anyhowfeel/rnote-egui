@@ -9,7 +9,15 @@ use rnote_compose::style::smooth::SmoothOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(
-    Copy, Clone, Debug, Serialize, Deserialize, num_derive::FromPrimitive, num_derive::ToPrimitive,
+    Copy,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    num_derive::FromPrimitive,
+    num_derive::ToPrimitive,
 )]
 #[serde(rename = "shaper_style")]
 pub enum ShaperStyle {

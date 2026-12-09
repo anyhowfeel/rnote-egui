@@ -67,7 +67,7 @@ impl Buildable for RectangleBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
         let rect = self.state_as_rect();
         rect.draw_composed(cx, style);

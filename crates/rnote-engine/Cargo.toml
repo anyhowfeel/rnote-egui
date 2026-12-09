@@ -10,39 +10,33 @@ version.workspace = true
 
 [dependencies]
 rnote-compose = { workspace = true }
+rnote-frame = { workspace = true }
+rnote-render = { workspace = true }
 
 anyhow = { workspace = true }
 approx = { workspace = true }
 base64 = { workspace = true }
-cairo-rs = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, optional = true }
 flate2 = { workspace = true }
+formel = { workspace = true }
 futures = { workspace = true }
 geo = { workspace = true }
-gio = { workspace = true }
-glib = { workspace = true }
 hayro = { workspace = true }
 hayro-svg = { workspace = true }
 ijson = { workspace = true }
 image = { workspace = true }
 itertools = { workspace = true }
 kurbo = { workspace = true }
-librsvg = { workspace = true }
+math-core = { workspace = true }
 num-derive = { workspace = true }
 num-traits = { workspace = true }
-once_cell = { workspace = true }
 parry2d-f64 = { workspace = true }
 piet = { workspace = true }
-piet-cairo = { workspace = true }
 rand = { workspace = true }
-rand_distr = { workspace = true }
 rand_pcg = { workspace = true }
 rayon = { workspace = true }
-regex = { workspace = true }
-rodio = { workspace = true, optional = true }
-rough_piet = { workspace = true }
-roughr = { workspace = true }
+rodio = { workspace = true }
 roxmltree = { workspace = true }
 rstar = { workspace = true }
 semver = { workspace = true }
@@ -56,13 +50,9 @@ tracing = { workspace = true }
 unicode-segmentation = { workspace = true }
 usvg = { workspace = true }
 xmlwriter = { workspace = true }
-# the long-term plan is to remove the gtk4 dependency entirely after switching to another renderer.
-gtk4 = { workspace = true, optional = true }
 
 [dev-dependencies]
 approx = { workspace = true }
 
 [features]
 cli = ["dep:clap"]
-default = []
-ui = ["dep:gtk4", "dep:rodio"]

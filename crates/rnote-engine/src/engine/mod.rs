@@ -2,11 +2,17 @@
 pub mod animation;
 pub mod config;
 pub mod export;
+pub mod formula;
+pub(crate) mod frame;
 pub mod import;
+pub mod ink;
 pub mod rendering;
 pub mod snapshot;
 pub mod strokecontent;
 pub mod visual_debug;
+
+#[cfg(test)]
+mod tests;
 
 // Re-exports
 pub use animation::Animation;
@@ -18,14 +24,15 @@ pub use snapshot::EngineSnapshot;
 pub use strokecontent::{LayeredStroke, StrokeContent};
 
 // Imports
-use crate::Image;
 use crate::document::Layout;
 use crate::pens::PenMode;
 use crate::pens::{Pen, PenStyle};
 use crate::store::StrokeKey;
 use crate::store::render_comp::{self, RenderCompState};
+use crate::strokes::Stroke;
 use crate::strokes::content::GeneratedContentImages;
 use crate::strokes::textstroke::{TextAttribute, TextStyle};
+use crate::utils::Snapshotable;
 use crate::{Camera, Document, PenHolder, StrokeStore};
 use crate::{SelectionCollision, WidgetFlags};
 use futures::StreamExt;
@@ -36,9 +43,9 @@ use p2d::math::Vector2;
 use rnote_compose::eventresult::EventPropagation;
 use rnote_compose::ext::AabbExt;
 use rnote_compose::penevent::{PenEvent, ShortcutKey};
+use rnote_compose::shapes::Shapeable;
 use rnote_compose::{Color, SplitOrder};
 use serde::{Deserialize, Serialize};
-use snapshot::Snapshotable;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -52,7 +59,6 @@ pub struct EngineView<'a> {
     pub document: &'a Document,
     pub store: &'a StrokeStore,
     pub camera: &'a Camera,
-    #[cfg(feature = "ui")]
     pub audioplayer: &'a Option<crate::AudioPlayer>,
     pub animation: &'a Animation,
 }
@@ -67,7 +73,6 @@ macro_rules! engine_view {
             document: &$engine.document,
             store: &$engine.store,
             camera: &$engine.camera,
-            #[cfg(feature = "ui")]
             audioplayer: &$engine.audioplayer,
             animation: &$engine.animation,
         }
@@ -82,7 +87,6 @@ pub struct EngineViewMut<'a> {
     pub document: &'a mut Document,
     pub store: &'a mut StrokeStore,
     pub camera: &'a mut Camera,
-    #[cfg(feature = "ui")]
     pub audioplayer: &'a mut Option<crate::AudioPlayer>,
     pub animation: &'a mut Animation,
 }
@@ -97,7 +101,6 @@ macro_rules! engine_view_mut {
             document: &mut $engine.document,
             store: &mut $engine.store,
             camera: &mut $engine.camera,
-            #[cfg(feature = "ui")]
             audioplayer: &mut $engine.audioplayer,
             animation: &mut $engine.animation,
         }
@@ -113,7 +116,6 @@ impl EngineViewMut<'_> {
             document: self.document,
             store: self.store,
             camera: self.camera,
-            #[cfg(feature = "ui")]
             audioplayer: self.audioplayer,
             animation: self.animation,
         }
@@ -134,6 +136,8 @@ pub enum EngineTask {
         images: GeneratedContentImages,
         /// The image scale-factor the render task was using while generating the images.
         image_scale: f64,
+        /// The render generation the task was started for, results of older generations are discarded.
+        generation: u64,
     },
     /// Appends the images to the rendering of the given stroke.
     ///
@@ -192,7 +196,6 @@ pub struct Engine {
     #[serde(rename = "penholder")]
     pub penholder: PenHolder,
 
-    #[cfg(feature = "ui")]
     #[serde(skip)]
     audioplayer: Option<crate::AudioPlayer>,
     #[serde(skip)]
@@ -202,22 +205,30 @@ pub struct Engine {
     tasks_tx: EngineTaskSender,
     #[serde(skip)]
     tasks_rx: Option<EngineTaskReceiver>,
-    // Background rendering
     #[serde(skip)]
-    background_tile_image: Option<Image>,
-    #[cfg(feature = "ui")]
+    background_tile_texture: Option<rnote_frame::Texture>,
     #[serde(skip)]
-    background_rendernodes: Vec<gtk4::gsk::RenderNode>,
-    // Origin indicator rendering
-    #[serde(skip)]
-    origin_indicator_image: Option<Image>,
-    #[cfg(feature = "ui")]
-    #[serde(skip)]
-    origin_indicator_rendernode: Option<gtk4::gsk::RenderNode>,
+    origin_indicator_texture: Option<rnote_frame::Texture>,
+}
+
+/// Registers the fonts bundled with Rnote for text layout, once per process.
+fn register_bundled_fonts() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        for font in [
+            &include_bytes!("../../data/fonts/GrapeNuts-Regular.ttf")[..],
+            &include_bytes!("../../data/fonts/OpenDyslexic-Regular.ttf")[..],
+            &include_bytes!("../../data/fonts/TT2020Base-Regular.ttf")[..],
+            &include_bytes!("../../data/fonts/Virgil.ttf")[..],
+        ] {
+            rnote_render::register_font(font.to_vec());
+        }
+    });
 }
 
 impl Default for Engine {
     fn default() -> Self {
+        register_bundled_fonts();
         let (tasks_tx, tasks_rx) = futures::channel::mpsc::unbounded::<EngineTask>();
 
         Self {
@@ -227,17 +238,12 @@ impl Default for Engine {
             camera: Camera::default(),
             penholder: PenHolder::default(),
 
-            #[cfg(feature = "ui")]
             audioplayer: None,
             animation: Animation::default(),
             tasks_tx: EngineTaskSender(tasks_tx),
             tasks_rx: Some(EngineTaskReceiver(tasks_rx)),
-            background_tile_image: None,
-            #[cfg(feature = "ui")]
-            background_rendernodes: Vec::default(),
-            origin_indicator_image: None,
-            #[cfg(feature = "ui")]
-            origin_indicator_rendernode: None,
+            background_tile_texture: None,
+            origin_indicator_texture: None,
         }
     }
 }
@@ -285,30 +291,23 @@ impl Engine {
     pub fn set_pen_sounds(&mut self, pen_sounds: bool, pkg_data_dir: Option<PathBuf>) {
         self.config.write().pen_sounds = pen_sounds;
 
-        #[cfg(feature = "ui")]
-        {
-            if pen_sounds {
-                if let Some(pkg_data_dir) = pkg_data_dir {
-                    // Only create and init a new audioplayer if it does not already exist
-                    if self.audioplayer.is_none() {
-                        self.audioplayer = match crate::AudioPlayer::new_init(pkg_data_dir) {
-                            Ok(audioplayer) => Some(audioplayer),
-                            Err(e) => {
-                                error!(
-                                    "Creating a new audioplayer failed while enabling pen sounds, Err: {e:?}"
-                                );
-                                None
-                            }
+        if pen_sounds {
+            if let Some(pkg_data_dir) = pkg_data_dir {
+                // Only create and init a new audioplayer if it does not already exist
+                if self.audioplayer.is_none() {
+                    self.audioplayer = match crate::AudioPlayer::new_init(pkg_data_dir) {
+                        Ok(audioplayer) => Some(audioplayer),
+                        Err(e) => {
+                            error!(
+                                "Creating a new audioplayer failed while enabling pen sounds, Err: {e:?}"
+                            );
+                            None
                         }
                     }
                 }
-            } else {
-                self.audioplayer.take();
             }
-        }
-        #[cfg(not(feature = "ui"))]
-        {
-            let _ = pkg_data_dir;
+        } else {
+            self.audioplayer.take();
         }
     }
 
@@ -396,23 +395,20 @@ impl Engine {
     /// Handle a received task from tasks_rx.
     /// Returns [WidgetFlags] to indicate what needs to be updated in the UI.
     ///
-    /// An example of how to use it:
+    /// The receiver from [Engine::take_engine_tasks_rx] can be awaited on a separate thread
+    /// which forwards the tasks to the UI thread, where they are handled:
     /// ```rust, ignore
-    ///
-    /// glib::spawn_future_local(clone!(@weak canvas, @weak appwindow => async move {
-    ///    let mut task_rx = canvas.engine_mut().regenerate_channel();
-    ///
-    ///    loop {
-    ///        if let Some(task) = task_rx.next().await {
-    ///            let (widget_flags, quit) = canvas.engine_mut().handle_engine_task(task);
-    ///            canvas.emit_handle_widget_flags(widget_flags);
-    ///
-    ///            if quit {
-    ///                break;
-    ///            }
-    ///        }
-    ///    }
-    /// }));
+    /// let mut tasks_rx = engine.take_engine_tasks_rx().unwrap();
+    /// std::thread::spawn(move || {
+    ///     while let Some(task) = futures::executor::block_on(tasks_rx.recv()) {
+    ///         ui_tx.send(task);
+    ///         request_repaint();
+    ///     }
+    /// });
+    /// // on the UI thread:
+    /// while let Ok(task) = ui_rx.try_recv() {
+    ///     let (widget_flags, quit) = engine.handle_engine_task(task);
+    /// }
     /// ```
     pub fn handle_engine_task(&mut self, task: EngineTask) -> (WidgetFlags, bool) {
         let mut widget_flags = WidgetFlags::default();
@@ -423,6 +419,7 @@ impl Engine {
                 key,
                 images,
                 image_scale,
+                generation,
             } => {
                 if let Some(state) = self.store.render_comp_state(key) {
                     match state {
@@ -431,11 +428,12 @@ impl Engine {
                             // so we just discard the render task result
                         }
                         RenderCompState::BusyRenderingInTask => {
-                            if (self.camera.image_scale()
-                                - render_comp::RENDER_IMAGE_SCALE_TOLERANCE
-                                ..self.camera.image_scale()
-                                    + render_comp::RENDER_IMAGE_SCALE_TOLERANCE)
-                                .contains(&image_scale)
+                            if self.store.render_generation(key) == Some(generation)
+                                && (self.camera.image_scale()
+                                    - render_comp::RENDER_IMAGE_SCALE_TOLERANCE
+                                    ..self.camera.image_scale()
+                                        + render_comp::RENDER_IMAGE_SCALE_TOLERANCE)
+                                    .contains(&image_scale)
                             {
                                 // Only when the image scale is roughly the same as when the render task was started,
                                 // the new images are considered valid and can replace the old.
@@ -588,7 +586,32 @@ impl Engine {
     ///
     /// Repeated calls to this function reset the timeout.
     pub fn zoom_w_timeout(&mut self, zoom: f64) -> WidgetFlags {
-        self.camera.zoom_w_timeout(zoom, self.tasks_tx.clone())
+        let widget_flags = self.camera.zoom_w_timeout(zoom, self.tasks_tx.clone());
+        self.rerender_diagram_for_zoom();
+        widget_flags
+    }
+
+    fn rerender_diagram_for_zoom(&mut self) {
+        // shortcut: rendered on the UI thread, which a diagram of hundreds of items would feel.
+        const MAX_ITEMS: usize = 200;
+        let keys: Vec<StrokeKey> = self
+            .store
+            .stroke_keys_as_rendered_intersecting_bounds(self.camera.viewport())
+            .into_iter()
+            .filter(|&key| {
+                matches!(
+                    self.store.get_stroke_ref(key),
+                    Some(Stroke::DiagramNode(_) | Stroke::DiagramConnector(_))
+                )
+            })
+            .collect();
+        if keys.len() <= MAX_ITEMS {
+            self.store.regenerate_rendering_for_strokes(
+                &keys,
+                self.camera.viewport(),
+                self.camera.total_zoom() * self.camera.scale_factor(),
+            );
+        }
     }
 
     pub fn set_scale_factor(&mut self, scale_factor: f64) -> WidgetFlags {
@@ -721,14 +744,30 @@ impl Engine {
     pub fn fetch_clipboard_content(
         &self,
     ) -> oneshot::Receiver<anyhow::Result<(Vec<(Vec<u8>, String)>, WidgetFlags)>> {
+        let selection = self.store.selection_keys_w_connectors();
+        if !selection.is_empty() {
+            let stroke_content = self.store.fetch_stroke_content(&selection);
+            return spawn_stroke_content_clipboard(stroke_content, WidgetFlags::default());
+        }
         self.penholder.fetch_clipboard_content(&engine_view!(self))
     }
 
-    /// Cut clipboard content from the current pen.
+    /// Cut clipboard content from the current pen, or from any selected strokes in the store.
     #[allow(clippy::type_complexity)]
     pub fn cut_clipboard_content(
         &mut self,
     ) -> oneshot::Receiver<anyhow::Result<(Vec<(Vec<u8>, String)>, WidgetFlags)>> {
+        let selection = self.store.selection_keys_w_connectors();
+        if !selection.is_empty() {
+            let stroke_content = self.store.cut_stroke_content(&selection);
+            let mut widget_flags = self.current_pen_update_state()
+                | self.finish_temporary_selector()
+                | self.store.record(Instant::now())
+                | self.update_rendering_current_viewport();
+            widget_flags.store_modified = true;
+            widget_flags.redraw = true;
+            return spawn_stroke_content_clipboard(stroke_content, widget_flags);
+        }
         self.penholder
             .cut_clipboard_content(&mut engine_view_mut!(self))
     }
@@ -753,12 +792,24 @@ impl Engine {
             | self.update_rendering_current_viewport()
     }
 
+    /// Clears a temporary selector override once no strokes remain selected.
+    fn finish_temporary_selector(&mut self) -> WidgetFlags {
+        let base_style = self.penholder.current_pen_style(&engine_view!(self));
+        if self.current_pen_style_w_override() == PenStyle::Selector
+            && base_style != PenStyle::Selector
+            && self.nothing_selected()
+        {
+            self.change_pen_style_override(None)
+        } else {
+            WidgetFlags::default()
+        }
+    }
+
     pub fn deselect_all_strokes(&mut self) -> WidgetFlags {
-        let widget_flags = self.change_pen_style(PenStyle::Selector);
         self.store
             .set_selected_keys(&self.store.selection_keys_as_rendered(), false);
-        widget_flags
-            | self.current_pen_update_state()
+        self.current_pen_update_state()
+            | self.finish_temporary_selector()
             | self.doc_resize_autoexpand()
             | self.record(Instant::now())
             | self.update_rendering_current_viewport()
@@ -783,6 +834,47 @@ impl Engine {
 
     pub fn duplicate_selection(&mut self) -> WidgetFlags {
         let new_selected = self.store.duplicate_selection();
+        // Remap DiagramIds on duplicated DiagramNodes & DiagramConnectors so duplicates are independent
+        // and never collide in widget IDs or connector lookups.
+        let mut id_map = std::collections::HashMap::new();
+        for &key in &new_selected {
+            if let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_mut(key) {
+                let new_id = crate::diagram::DiagramId::new();
+                id_map.insert(node.id, new_id);
+                node.id = new_id;
+            }
+        }
+        if !id_map.is_empty()
+            || new_selected.iter().any(|&k| {
+                matches!(
+                    self.store.get_stroke_ref(k),
+                    Some(Stroke::DiagramConnector(_))
+                )
+            })
+        {
+            let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+            for &key in &new_selected {
+                if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+                    conn.id = crate::diagram::DiagramId::new();
+                    if let crate::diagram::ConnectorEndpoint::Attached { node_id, .. } =
+                        &mut conn.start
+                    {
+                        if let Some(&mapped) = id_map.get(node_id) {
+                            *node_id = mapped;
+                        }
+                    }
+                    if let crate::diagram::ConnectorEndpoint::Attached { node_id, .. } =
+                        &mut conn.end
+                    {
+                        if let Some(&mapped) = id_map.get(node_id) {
+                            *node_id = mapped;
+                        }
+                    }
+                    conn.recompute_route(|id| lookup.get(&id));
+                }
+            }
+            crate::diagram::ops::reroute_all_connectors(&mut self.store);
+        }
         self.store.update_geometry_for_strokes(&new_selected);
         self.current_pen_update_state()
             | self.doc_resize_autoexpand()
@@ -794,6 +886,7 @@ impl Engine {
         let selection_keys = self.store.selection_keys_as_rendered();
         self.store.set_trashed_keys(&selection_keys, true);
         self.current_pen_update_state()
+            | self.finish_temporary_selector()
             | self.doc_resize_autoexpand()
             | self.record(Instant::now())
             | self.update_rendering_current_viewport()
@@ -898,6 +991,38 @@ impl Engine {
         widget_flags
     }
 
+    /// Switches to the text tool, ready to type at `pos`.
+    pub fn start_text_at(&mut self, pos: Vector2) -> WidgetFlags {
+        let widget_flags =
+            self.change_pen_style(PenStyle::Typewriter) | self.change_pen_style_override(None);
+        if let Pen::Typewriter(typewriter) = self.penholder.current_pen_mut() {
+            typewriter.start_at(pos);
+        }
+        widget_flags
+    }
+
+    /// Applies the configured font to the text box being edited.
+    pub fn text_apply_config_font(&mut self) -> WidgetFlags {
+        let font = self
+            .config
+            .read()
+            .pens_config
+            .typewriter_config
+            .text_style
+            .clone();
+        let mut widget_flags = WidgetFlags::default();
+        if let Pen::Typewriter(typewriter) = self.penholder.current_pen_mut() {
+            widget_flags |= typewriter.change_text_style_in_modifying_stroke(
+                |style| {
+                    style.font_size = font.font_size;
+                    style.font_family = font.font_family;
+                },
+                &mut engine_view_mut!(self),
+            );
+        }
+        widget_flags
+    }
+
     /// Handle a requested animation frame.
     ///
     /// Can request another frame using `EngineViewMut#animation.claim_frame()`.
@@ -910,4 +1035,803 @@ impl Engine {
         self.penholder
             .current_pen_style_w_override(&engine_view!(self))
     }
+
+    // ---- P2P Collaboration & Diagram Facade ----
+
+    pub fn set_collab_change_feed(&mut self, enabled: bool) {
+        self.store.set_change_feed_enabled(enabled);
+    }
+
+    pub fn drain_stroke_changes(&mut self) -> Vec<crate::store::StrokeChange> {
+        self.store.drain_changes()
+    }
+
+    pub fn collab_stroke_keys(&self) -> Vec<StrokeKey> {
+        self.store.stroke_keys_as_rendered()
+    }
+
+    pub fn collab_selection_keys(&self) -> Vec<StrokeKey> {
+        self.store.selection_keys_unordered()
+    }
+
+    pub fn collab_get_stroke(&self, key: StrokeKey) -> Option<&Stroke> {
+        self.store.get_stroke_ref(key)
+    }
+
+    pub fn collab_insert_stroke(
+        &mut self,
+        stroke: Stroke,
+        layer: Option<crate::store::chrono_comp::StrokeLayer>,
+    ) -> StrokeKey {
+        self.store
+            .with_suppressed_changes(|s| s.insert_stroke(stroke, layer))
+    }
+
+    /// Translates a remote stroke in place and shifts its rendered images without re-rendering.
+    pub fn collab_translate_stroke(&mut self, key: StrokeKey, offset: Vector2) -> bool {
+        self.store.with_suppressed_changes(|s| {
+            let Some(stroke) = s.get_stroke_mut(key) else {
+                return false;
+            };
+            rnote_compose::Transformable::translate(stroke, offset);
+            s.update_geometry_for_stroke_keep_rendering(key);
+            s.translate_strokes_images(&[key], offset);
+            true
+        })
+    }
+
+    /// Appends segments to a remote brush stroke and renders only the new segments.
+    pub fn collab_append_brush_segments(
+        &mut self,
+        key: StrokeKey,
+        segments: Vec<rnote_compose::penpath::Segment>,
+    ) -> bool {
+        if segments.is_empty() {
+            return false;
+        }
+        let n_segments = segments.len();
+        let viewport = self.camera.viewport();
+        let image_scale = self.camera.image_scale();
+        let tasks_tx = self.tasks_tx.clone();
+        self.store.with_suppressed_changes(|s| {
+            if !s.append_brush_segments(key, segments) {
+                return false;
+            }
+            s.append_rendering_last_segments(tasks_tx, key, n_segments, viewport, image_scale);
+            true
+        })
+    }
+
+    /// Replaces the stroke. Returns true if it only moved, in which case the existing rendering was
+    /// translated along and needs no regeneration.
+    pub fn collab_replace_stroke(&mut self, key: StrokeKey, stroke: Stroke) -> bool {
+        self.store.with_suppressed_changes(|s| {
+            let Some(slot) = s.get_stroke_mut(key) else {
+                return false;
+            };
+            let offset = stroke.bounds().mins - slot.bounds().mins;
+            let moved = offset != Vector2::ZERO && {
+                let mut probe = slot.clone();
+                rnote_compose::Transformable::translate(&mut probe, offset);
+                matches!(
+                    (serde_json::to_vec(&probe), serde_json::to_vec(&stroke)),
+                    (Ok(a), Ok(b)) if a == b
+                )
+            };
+            *slot = stroke;
+            if moved {
+                s.update_geometry_for_stroke_keep_rendering(key);
+                s.translate_strokes_images(&[key], offset);
+            } else {
+                s.update_geometry_for_stroke(key);
+            }
+            moved
+        })
+    }
+
+    pub fn collab_remove_stroke(&mut self, key: StrokeKey) {
+        self.store.with_suppressed_changes(|s| {
+            let _ = s.remove_stroke(key);
+        });
+    }
+
+    pub fn collab_clear(&mut self) -> WidgetFlags {
+        let prev = self.store.set_suppress_changes(true);
+        let flags = self.clear();
+        self.store.set_suppress_changes(prev);
+        flags
+    }
+
+    pub fn collab_regenerate_strokes(&mut self, keys: Vec<StrokeKey>) {
+        // Supersedes renders already in flight, whose results are then discarded as stale.
+        self.store.set_rendering_dirty_for_strokes(&keys);
+        self.store.regenerate_rendering_for_strokes_threaded(
+            self.tasks_tx.clone(),
+            &keys,
+            self.camera.viewport(),
+            self.camera.image_scale(),
+        );
+    }
+
+    pub fn collab_regenerate_viewport(&mut self) {
+        self.store.regenerate_rendering_in_viewport_threaded(
+            self.tasks_tx.clone(),
+            false,
+            self.camera.viewport(),
+            self.camera.image_scale(),
+        );
+    }
+
+    /// Snapshot of all diagram nodes (key, id, bounds, selected, label) in render order.
+    pub fn diagram_nodes_snapshot(
+        &self,
+    ) -> (
+        Vec<(StrokeKey, crate::diagram::DiagramId, Aabb, bool, String)>,
+        usize,
+    ) {
+        let mut nodes = Vec::new();
+        let mut selected_connectors = 0usize;
+        for key in self.store.stroke_keys_as_rendered() {
+            let selected = self.store.selected(key).unwrap_or(false);
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            match stroke {
+                Stroke::DiagramNode(node) => {
+                    nodes.push((key, node.id, node.bounds, selected, node.label.clone()));
+                }
+                Stroke::DiagramConnector(_) => {
+                    if selected {
+                        selected_connectors += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (nodes, selected_connectors)
+    }
+
+    pub fn diagram_insert_node(&mut self, node: crate::diagram::DiagramNode) -> StrokeKey {
+        let prev = self.store.selection_keys_unordered();
+        self.store.set_selected_keys(&prev, false);
+        let key = self.store.insert_stroke(Stroke::DiagramNode(node), None);
+        self.store.set_selected(key, true);
+        self.diagram_refresh_keys(vec![key]);
+        key
+    }
+
+    pub fn diagram_insert_connector(
+        &mut self,
+        mut conn: crate::diagram::DiagramConnector,
+    ) -> StrokeKey {
+        let nodes = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        conn.recompute_route(|id| nodes.get(&id));
+        let key = self
+            .store
+            .insert_stroke(Stroke::DiagramConnector(conn), None);
+        self.diagram_refresh_keys(vec![key]);
+        key
+    }
+
+    pub fn diagram_insert_batch(
+        &mut self,
+        nodes: Vec<crate::diagram::DiagramNode>,
+        connectors: Vec<crate::diagram::DiagramConnector>,
+    ) {
+        for n in nodes {
+            self.store.insert_stroke(Stroke::DiagramNode(n), None);
+        }
+        let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        for mut c in connectors {
+            c.recompute_route(|id| lookup.get(&id));
+            self.store.insert_stroke(Stroke::DiagramConnector(c), None);
+        }
+        self.collab_regenerate_viewport();
+    }
+
+    fn diagram_refresh_keys(&mut self, keys: Vec<StrokeKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.store.update_geometry_for_strokes(&keys);
+        // Not threaded: during drags an older render could finish last and stay on screen.
+        // Use total_zoom so edits right after a scroll-zoom stay crisp at the active zoom level.
+        self.store.regenerate_rendering_for_strokes(
+            &keys,
+            self.camera.viewport(),
+            self.camera.total_zoom() * self.camera.scale_factor(),
+        );
+    }
+
+    pub fn diagram_mutate_selected_nodes(
+        &mut self,
+        mut f: impl FnMut(&mut crate::diagram::DiagramNode),
+    ) {
+        let sel = self.store.selection_keys_unordered();
+        let mut mutated = Vec::new();
+        for key in sel {
+            if let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_mut(key) {
+                f(node);
+                mutated.push(key);
+            }
+        }
+        for &key in &mutated {
+            self.diagram_grow_to_fit(key);
+        }
+        self.diagram_refresh_keys(mutated);
+    }
+
+    pub fn diagram_mutate_selected_connectors(
+        &mut self,
+        mut f: impl FnMut(&mut crate::diagram::DiagramConnector),
+    ) {
+        let sel = self.store.selection_keys_unordered();
+        let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        let mut mutated = Vec::new();
+        for key in sel {
+            if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+                f(conn);
+                conn.recompute_route(|id| lookup.get(&id));
+                mutated.push(key);
+            }
+        }
+        self.diagram_refresh_keys(mutated);
+    }
+
+    pub fn diagram_align_selected(&mut self, mode: crate::diagram::AlignMode) {
+        let sel = self.store.selection_keys_unordered();
+        let mut keys = crate::diagram::ops::align_store_nodes(&mut self.store, &sel, mode);
+        keys.extend(sel);
+        self.diagram_refresh_keys(keys);
+    }
+
+    pub fn diagram_distribute_selected(&mut self, axis: crate::diagram::DistributeAxis) {
+        let sel = self.store.selection_keys_unordered();
+        let mut keys = crate::diagram::ops::distribute_store_nodes(&mut self.store, &sel, axis);
+        keys.extend(sel);
+        self.diagram_refresh_keys(keys);
+    }
+
+    pub fn diagram_quick_add(
+        &mut self,
+        source_id: crate::diagram::DiagramId,
+        port: crate::diagram::PortId,
+        kind: crate::diagram::DiagramShapeKind,
+        gap: f64,
+    ) -> bool {
+        let added = crate::diagram::ops::quick_add_connected_node(
+            &mut self.store,
+            source_id,
+            port,
+            kind,
+            gap,
+        );
+        let Some((node_key, ..)) = added else {
+            return false;
+        };
+        // Selected, so the next click on a dot continues from here.
+        self.diagram_select_single(node_key);
+        self.collab_regenerate_viewport();
+        true
+    }
+
+    pub fn diagram_resize_node(&mut self, key: StrokeKey, new_bounds: Aabb) {
+        let rerouted =
+            crate::diagram::ops::resize_node_and_reroute(&mut self.store, key, new_bounds);
+        let mut keys = vec![key];
+        keys.extend(rerouted);
+        self.diagram_refresh_keys(keys);
+    }
+
+    /// Resizes a standalone `TextStroke` from Diagram/Chart mode by scaling its font size
+    /// proportionally to the dragged height and updating its wrap width and origin.
+    pub fn diagram_resize_text(
+        &mut self,
+        key: StrokeKey,
+        new_bounds: Aabb,
+        orig_bounds: Aabb,
+        orig_font_size: f64,
+    ) {
+        if let Some(Stroke::TextStroke(textstroke)) = self.store.get_stroke_mut(key) {
+            let orig_h = orig_bounds.extents().y.max(1.0);
+            let scale = (new_bounds.extents().y / orig_h).clamp(0.2, 8.0);
+            let new_font_size = (orig_font_size * scale).clamp(8.0, 256.0);
+            textstroke.text_style.font_size = new_font_size;
+            textstroke
+                .text_style
+                .set_max_width(Some(new_bounds.extents().x.max(24.0)));
+            textstroke.affine.translation = new_bounds.mins;
+            self.diagram_refresh_keys(vec![key]);
+        }
+    }
+
+    pub fn diagram_move_nodes(&mut self, keys: &[StrokeKey], delta: Vector2) {
+        let mut touched = keys.to_vec();
+        touched.extend(crate::diagram::ops::move_nodes_and_reroute(
+            &mut self.store,
+            keys,
+            delta,
+        ));
+        let ink: Vec<StrokeKey> = keys
+            .iter()
+            .copied()
+            .filter(|&k| !matches!(self.store.get_stroke_ref(k), Some(Stroke::DiagramNode(_))))
+            .collect();
+        if !ink.is_empty() {
+            self.store.translate_strokes(&ink, delta);
+            self.store.translate_strokes_images(&ink, delta);
+        }
+        // Arrows inside the selection move along, bends and free ends included.
+        let nodes = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        for key in self.store.selection_keys_w_connectors() {
+            if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+                rnote_compose::Transformable::translate(conn, delta);
+                conn.recompute_route(|id| nodes.get(&id));
+                touched.push(key);
+            }
+        }
+        self.diagram_refresh_keys(touched);
+    }
+
+    pub fn diagram_snap_guides(
+        &self,
+        moving_keys: &[StrokeKey],
+        candidate_bounds: Aabb,
+        threshold: f64,
+    ) -> crate::diagram::SnapResult {
+        crate::diagram::ops::compute_store_snap_guides(
+            &self.store,
+            candidate_bounds,
+            moving_keys,
+            threshold,
+        )
+    }
+
+    /// ID, whether it is a connector, and the editable text of a diagram item.
+    pub fn diagram_label(
+        &self,
+        key: StrokeKey,
+        slot: crate::diagram::LabelPlacement,
+    ) -> Option<(crate::diagram::DiagramId, bool, String)> {
+        match self.store.get_stroke_ref(key)? {
+            Stroke::DiagramNode(n) if !n.secondary_label.is_empty() => {
+                Some((n.id, false, format!("{}\n{}", n.label, n.secondary_label)))
+            }
+            Stroke::DiagramNode(n) => Some((n.id, false, n.label.clone())),
+            Stroke::DiagramConnector(c) => Some((c.id, true, c.label_at(slot).to_string())),
+            _ => None,
+        }
+    }
+
+    /// Caret and selection of `cursor` (`[caret, anchor]` character indices) in the drawn label.
+    pub fn diagram_label_caret(
+        &self,
+        key: StrokeKey,
+        slot: crate::diagram::LabelPlacement,
+        cursor: [usize; 2],
+    ) -> Option<crate::diagram::render::LabelCaret> {
+        crate::diagram::render::label_caret(self.store.get_stroke_ref(key)?, slot, cursor)
+    }
+
+    /// Character index of the drawn label closest to `pos`.
+    pub fn diagram_label_hit(
+        &self,
+        key: StrokeKey,
+        slot: crate::diagram::LabelPlacement,
+        pos: Vector2,
+    ) -> Option<usize> {
+        crate::diagram::render::label_hit(self.store.get_stroke_ref(key)?, slot, pos)
+    }
+
+    pub fn diagram_set_label(
+        &mut self,
+        id: crate::diagram::DiagramId,
+        is_connector: bool,
+        slot: crate::diagram::LabelPlacement,
+        text: String,
+    ) {
+        let mut mutated = Vec::new();
+        for key in self.store.stroke_keys_as_rendered() {
+            let is_target = match self.store.get_stroke_ref(key) {
+                Some(Stroke::DiagramNode(n)) => !is_connector && n.id == id,
+                Some(Stroke::DiagramConnector(c)) => is_connector && c.id == id,
+                _ => false,
+            };
+            if is_target && let Some(stroke) = self.store.get_stroke_mut(key) {
+                match stroke {
+                    Stroke::DiagramNode(n) if !is_connector && n.id == id => {
+                        if n.shape == crate::diagram::DiagramShapeKind::UmlClass {
+                            if let Some((head, body)) = text.split_once('\n') {
+                                n.label = head.to_string();
+                                n.secondary_label = body.to_string();
+                            } else {
+                                n.label = text.clone();
+                                n.secondary_label.clear();
+                            }
+                        } else {
+                            n.label = text.clone();
+                        }
+                        mutated.push(key);
+                    }
+                    Stroke::DiagramConnector(c) if is_connector && c.id == id => {
+                        *c.label_at_mut(slot) = text.clone();
+                        mutated.push(key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &key in &mutated {
+            self.diagram_grow_to_fit(key);
+        }
+        self.diagram_refresh_keys(mutated);
+    }
+
+    /// Grows a shape around its center until its text fits; circles stay round.
+    fn diagram_grow_to_fit(&mut self, key: StrokeKey) {
+        let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_ref(key) else {
+            return;
+        };
+        let mut extra = crate::diagram::render::label_overflow(node);
+        if node.shape == crate::diagram::DiagramShapeKind::Circle {
+            extra = Vector2::splat(extra.max_element());
+        }
+        if extra != Vector2::ZERO {
+            let bounds = Aabb::new(
+                node.bounds.mins - extra * 0.5,
+                node.bounds.maxs + extra * 0.5,
+            );
+            self.diagram_resize_node(key, bounds);
+        }
+    }
+
+    /// Returns `(key, id, cached_points)` for every currently selected `DiagramConnector`.
+    pub fn diagram_selected_connectors_snapshot(
+        &self,
+    ) -> Vec<(
+        StrokeKey,
+        crate::diagram::DiagramId,
+        Vec<Vector2>,
+        crate::diagram::ConnectorRouting,
+    )> {
+        let mut out = Vec::new();
+        for key in self.store.stroke_keys_as_rendered() {
+            if !self.store.selected(key).unwrap_or(false) {
+                continue;
+            }
+            if let Some(Stroke::DiagramConnector(c)) = self.store.get_stroke_ref(key) {
+                out.push((key, c.id, c.cached_points.clone(), c.routing));
+            }
+        }
+        out
+    }
+
+    /// Detach, re-attach, or move either endpoint of a `DiagramConnector` and immediately re-render it.
+    pub fn diagram_update_connector_endpoint(
+        &mut self,
+        key: StrokeKey,
+        is_start: bool,
+        endpoint: crate::diagram::ConnectorEndpoint,
+    ) {
+        let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+            if is_start {
+                conn.start = endpoint;
+            } else {
+                conn.end = endpoint;
+            }
+            conn.recompute_route(|id| lookup.get(&id));
+            self.diagram_refresh_keys(vec![key]);
+        }
+    }
+
+    /// Drag segment `index` of an orthogonal connector whose route was `points`.
+    pub fn diagram_move_connector_segment(
+        &mut self,
+        key: StrokeKey,
+        points: &[Vector2],
+        index: usize,
+        to: Vector2,
+    ) {
+        let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+            conn.waypoints = crate::diagram::routing::move_segment(points, index, to);
+            conn.recompute_route(|id| lookup.get(&id));
+            self.diagram_refresh_keys(vec![key]);
+        }
+    }
+
+    /// Brings the selection to the front, or sends it behind everything else.
+    pub fn diagram_z_order(&mut self, to_front: bool) {
+        for key in self.store.stroke_keys_as_rendered() {
+            if self.store.selected(key) == Some(to_front) {
+                self.store.update_chrono_to_last(key);
+            }
+        }
+    }
+
+    /// Moves a connector's `from` label to the start, middle or end slot nearest `point`,
+    /// swapping with the label there, and returns the slot it landed in.
+    pub fn diagram_move_connector_label(
+        &mut self,
+        key: StrokeKey,
+        from: crate::diagram::LabelPlacement,
+        point: Vector2,
+    ) -> crate::diagram::LabelPlacement {
+        let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) else {
+            return from;
+        };
+        let to = conn.nearest_label_placement(point);
+        if to != from {
+            let moved = std::mem::take(conn.label_at_mut(from));
+            let displaced = std::mem::replace(conn.label_at_mut(to), moved);
+            *conn.label_at_mut(from) = displaced;
+            self.diagram_refresh_keys(vec![key]);
+        }
+        to
+    }
+
+    /// Set or clear the single manual bend waypoint on a `DiagramConnector` and immediately re-render it.
+    pub fn diagram_set_connector_waypoint(&mut self, key: StrokeKey, waypoint: Option<Vector2>) {
+        let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
+        if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
+            conn.waypoints = waypoint.into_iter().collect();
+            conn.recompute_route(|id| lookup.get(&id));
+            self.diagram_refresh_keys(vec![key]);
+        }
+    }
+
+    pub fn diagram_select_single(&mut self, key: StrokeKey) {
+        let prev = self.store.selection_keys_unordered();
+        if !prev.is_empty() {
+            self.store.set_selected_keys(&prev, false);
+        }
+        self.store.set_selected(key, true);
+    }
+
+    pub fn diagram_toggle_select(&mut self, key: StrokeKey) {
+        let currently_selected = self.store.selected(key).unwrap_or(false);
+        self.store.set_selected(key, !currently_selected);
+    }
+
+    pub fn diagram_deselect_all(&mut self) {
+        let prev = self.store.selection_keys_unordered();
+        if !prev.is_empty() {
+            self.store.set_selected_keys(&prev, false);
+        }
+    }
+
+    pub fn diagram_select_in_rect(&mut self, rect: Aabb) {
+        let prev = self.store.selection_keys_unordered();
+        if !prev.is_empty() {
+            self.store.set_selected_keys(&prev, false);
+        }
+        let mut to_select = Vec::new();
+        for key in self.store.stroke_keys_as_rendered() {
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            match stroke {
+                Stroke::DiagramNode(node) => {
+                    if node.bounds().intersects(&rect) {
+                        to_select.push(key);
+                    }
+                }
+                Stroke::DiagramConnector(conn) => {
+                    let hitboxes = conn.hitboxes();
+                    let intersects = if hitboxes.is_empty() {
+                        conn.bounds().intersects(&rect)
+                    } else {
+                        hitboxes.iter().any(|hb| hb.intersects(&rect))
+                    };
+                    if intersects {
+                        to_select.push(key);
+                    }
+                }
+                ink => {
+                    if ink.hitboxes().iter().any(|hb| hb.intersects(&rect)) {
+                        to_select.push(key);
+                    }
+                }
+            }
+        }
+        if !to_select.is_empty() {
+            self.store.set_selected_keys(&to_select, true);
+        }
+    }
+
+    /// Hit-tests diagram elements at `doc_pos` returning `(key, is_connector)`.
+    /// Checks `DiagramNode`s in reverse render order first, then `DiagramConnector`s by distance.
+    pub fn diagram_hit_test(&self, doc_pos: Vector2, tolerance: f64) -> Option<(StrokeKey, bool)> {
+        let rendered = self.store.stroke_keys_as_rendered();
+
+        // 1. Check diagram nodes in reverse render order (topmost first).
+        for &key in rendered.iter().rev() {
+            if let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_ref(key) {
+                if node.contains_point(doc_pos) {
+                    return Some((key, false));
+                }
+            }
+        }
+
+        // 2. Check diagram connectors in reverse render order, picking closest within tolerance.
+        let tol = tolerance.max(0.0);
+        let mut best_conn: Option<(StrokeKey, f64)> = None;
+        for &key in rendered.iter().rev() {
+            if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_ref(key) {
+                let threshold = tol + conn.stroke_width * 0.5;
+                let dist = conn.distance_to_point(doc_pos);
+                if dist <= threshold && best_conn.is_none_or(|(_, best_d)| dist < best_d) {
+                    best_conn = Some((key, dist));
+                }
+            }
+        }
+        if let Some((key, _)) = best_conn {
+            return Some((key, true));
+        }
+
+        // 3. Ink and text, topmost first. They move like shapes, so they are not arrows.
+        rendered.iter().rev().find_map(|&key| {
+            let stroke = self.store.get_stroke_ref(key)?;
+            let is_ink = !matches!(stroke, Stroke::DiagramNode(_) | Stroke::DiagramConnector(_));
+            (is_ink
+                && stroke
+                    .hitboxes()
+                    .iter()
+                    .any(|hb| hb.loosened(tol).contains_local_point(doc_pos)))
+            .then_some((key, false))
+        })
+    }
+
+    /// The selected items that move with a drag: shapes, text and ink, not arrows.
+    pub fn diagram_selected_movable_keys(&self) -> Vec<StrokeKey> {
+        self.store
+            .selection_keys_as_rendered()
+            .into_iter()
+            .filter(|&k| {
+                !matches!(
+                    self.store.get_stroke_ref(k),
+                    Some(Stroke::DiagramConnector(_))
+                )
+            })
+            .collect()
+    }
+
+    /// Bounds of the selected text and ink.
+    pub fn diagram_selected_ink_bounds(&self) -> Vec<Aabb> {
+        self.store
+            .selection_keys_as_rendered()
+            .into_iter()
+            .filter_map(|k| self.store.get_stroke_ref(k))
+            .filter(|s| !matches!(s, Stroke::DiagramNode(_) | Stroke::DiagramConnector(_)))
+            .map(|s| s.bounds())
+            .collect()
+    }
+
+    pub fn diagram_selected_node_keys(&self) -> Vec<StrokeKey> {
+        self.store
+            .selection_keys_as_rendered()
+            .into_iter()
+            .filter(|&k| matches!(self.store.get_stroke_ref(k), Some(Stroke::DiagramNode(_))))
+            .collect()
+    }
+
+    pub fn diagram_selected_style_snapshot(
+        &self,
+    ) -> Option<(
+        Option<crate::diagram::DiagramNode>,
+        Option<crate::diagram::DiagramConnector>,
+    )> {
+        let mut first_node = None;
+        let mut first_conn = None;
+        for key in self.store.selection_keys_as_rendered() {
+            match self.store.get_stroke_ref(key) {
+                Some(Stroke::DiagramNode(node)) if first_node.is_none() => {
+                    first_node = Some(node.clone());
+                }
+                Some(Stroke::DiagramConnector(conn)) if first_conn.is_none() => {
+                    first_conn = Some(conn.clone());
+                }
+                _ => {}
+            }
+            if first_node.is_some() && first_conn.is_some() {
+                break;
+            }
+        }
+        if first_node.is_none() && first_conn.is_none() {
+            None
+        } else {
+            Some((first_node, first_conn))
+        }
+    }
+
+    pub fn diagram_delete_selection_and_orphans(&mut self) -> WidgetFlags {
+        let selection_keys = self.store.selection_keys_as_rendered();
+        if selection_keys.is_empty() {
+            return WidgetFlags::default();
+        }
+
+        let mut deleted_node_ids = std::collections::HashSet::new();
+        let mut to_trash = std::collections::HashSet::new();
+        for &key in &selection_keys {
+            to_trash.insert(key);
+            if let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_ref(key) {
+                deleted_node_ids.insert(node.id);
+            }
+        }
+
+        if !deleted_node_ids.is_empty() {
+            for key in self.store.stroke_keys_as_rendered() {
+                if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_ref(key) {
+                    let start_orphan = conn
+                        .start
+                        .attached_node_id()
+                        .is_some_and(|id| deleted_node_ids.contains(&id));
+                    let end_orphan = conn
+                        .end
+                        .attached_node_id()
+                        .is_some_and(|id| deleted_node_ids.contains(&id));
+                    if start_orphan || end_orphan {
+                        to_trash.insert(key);
+                    }
+                }
+            }
+        }
+
+        let trash_keys: Vec<StrokeKey> = to_trash.into_iter().collect();
+        self.store.set_selected_keys(&trash_keys, false);
+        self.store.set_trashed_keys(&trash_keys, true);
+
+        let mut flags = self.current_pen_update_state()
+            | self.finish_temporary_selector()
+            | self.doc_resize_autoexpand()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport();
+        flags.redraw = true;
+        flags.store_modified = true;
+        flags
+    }
+}
+
+/// Serializes `StrokeContent` to clipboard MIME payloads (`StrokeContent`, `image/svg+xml`, `image/png`)
+/// on a background rayon thread so pasting into external chat apps gives a crisp PNG image while
+/// pasting inside Rnote restores native editable strokes & diagram elements.
+#[allow(clippy::type_complexity)]
+fn spawn_stroke_content_clipboard(
+    stroke_content: StrokeContent,
+    widget_flags: WidgetFlags,
+) -> oneshot::Receiver<anyhow::Result<(Vec<(Vec<u8>, String)>, WidgetFlags)>> {
+    let (sender, receiver) =
+        oneshot::channel::<anyhow::Result<(Vec<(Vec<u8>, String)>, WidgetFlags)>>();
+    rayon::spawn(move || {
+        let result = move || {
+            let mut clipboard_content = Vec::with_capacity(3);
+            let stroke_content_svg = stroke_content.gen_svg(
+                false,
+                false,
+                false,
+                StrokeContent::CLIPBOARD_EXPORT_MARGIN,
+            )?;
+            clipboard_content.push((
+                serde_json::to_string(&stroke_content)?.into_bytes(),
+                StrokeContent::MIME_TYPE.to_string(),
+            ));
+            if let Some(stroke_content_svg) = stroke_content_svg {
+                let clipboard_svg = stroke_content_svg.to_document();
+                clipboard_content.push((
+                    clipboard_svg.into_bytes(),
+                    crate::Svg::MIME_TYPE.to_string(),
+                ));
+                let image = stroke_content_svg
+                    .gen_image(Engine::STROKE_EXPORT_IMAGE_SCALE)?
+                    .into_encoded_bytes(image::ImageFormat::Png, None)?;
+                clipboard_content.push((image, String::from("image/png")));
+            }
+            Ok((clipboard_content, widget_flags))
+        };
+        if sender.send(result()).is_err() {
+            tracing::error!("Sending fetched clipboard content failed, receiver dropped.");
+        }
+    });
+    receiver
 }

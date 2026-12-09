@@ -1,4 +1,5 @@
 // Modules
+pub mod change;
 pub mod chrono_comp;
 pub mod keytree;
 pub mod render_comp;
@@ -7,6 +8,8 @@ pub mod stroke_comp;
 pub mod trash_comp;
 
 // Re-exports
+use crate::diagram::DiagramId;
+pub use change::{StrokeChange, TransformKind};
 pub use chrono_comp::ChronoComponent;
 use keytree::KeyTree;
 pub use render_comp::RenderComponent;
@@ -96,6 +99,12 @@ pub struct StrokeStore {
     /// Needs to be updated with `update_with_key()` when strokes changed their geometry or position!
     #[serde(skip)]
     key_tree: KeyTree,
+    #[serde(skip)]
+    change_feed_enabled: bool,
+    #[serde(skip)]
+    suppress_changes: bool,
+    #[serde(skip)]
+    changes: Vec<StrokeChange>,
 }
 
 impl Default for StrokeStore {
@@ -114,6 +123,9 @@ impl Default for StrokeStore {
             key_tree: KeyTree::default(),
 
             chrono_counter: 0,
+            change_feed_enabled: false,
+            suppress_changes: false,
+            changes: Vec::new(),
         }
     }
 }
@@ -133,11 +145,24 @@ impl StrokeStore {
         self.chrono_components = Arc::clone(&snapshot.chrono_components);
         self.chrono_counter = snapshot.chrono_counter;
 
+        // New diagram items must not reuse an ID from the loaded file.
+        for stroke in self.stroke_components.values() {
+            match &**stroke {
+                Stroke::DiagramNode(node) => DiagramId::ensure_above(node.id),
+                Stroke::DiagramConnector(conn) => DiagramId::ensure_above(conn.id),
+                _ => {}
+            }
+        }
         self.update_geometry_for_strokes(&self.keys_unordered());
         self.rebuild_selection_components_slotmap();
         self.rebuild_trash_components_slotmap();
         self.rebuild_render_components_slotmap();
         self.rebuild_rtree();
+        if self.change_feed_enabled && !self.suppress_changes {
+            for key in self.stroke_keys_unordered() {
+                self.changes.push(StrokeChange::Inserted { key });
+            }
+        }
         widget_flags |= self.clear_history(self.create_history_entry());
         widget_flags
     }
@@ -173,6 +198,10 @@ impl StrokeStore {
 
     /// Import the given history entry and replaces the current state with it.
     fn import_history_entry(&mut self, history_entry: HistoryEntry) {
+        if self.change_feed_enabled && !self.suppress_changes {
+            self.emit_history_diff(&history_entry);
+        }
+
         self.stroke_components = Arc::clone(&history_entry.stroke_components);
         self.trash_components = Arc::clone(&history_entry.trash_components);
         self.chrono_components = Arc::clone(&history_entry.chrono_components);
@@ -336,25 +365,37 @@ impl StrokeStore {
         self.render_components
             .insert(key, RenderComponent::default());
 
+        self.push_change(StrokeChange::Inserted { key });
+
         key
     }
 
     /// Permanently remove a stroke with the given key from the store.
     #[allow(unused)]
     pub(crate) fn remove_stroke(&mut self, key: StrokeKey) -> Option<Stroke> {
+        let was_live = !self.trashed(key).unwrap_or(false);
         Arc::make_mut(&mut self.trash_components).remove(key);
         Arc::make_mut(&mut self.selection_components).remove(key);
         Arc::make_mut(&mut self.chrono_components).remove(key);
         self.render_components.remove(key);
 
         self.key_tree.remove_with_key(key);
-        Arc::make_mut(&mut self.stroke_components)
+        let removed = Arc::make_mut(&mut self.stroke_components)
             .remove(key)
-            .map(|stroke| (*stroke).clone())
+            .map(|stroke| (*stroke).clone());
+        if removed.is_some() && was_live {
+            self.push_change(StrokeChange::Removed { key });
+        }
+        removed
     }
 
     /// Clears the entire store.
     pub(super) fn clear(&mut self) -> WidgetFlags {
+        if self.change_feed_enabled && !self.suppress_changes {
+            for key in self.stroke_keys_unordered() {
+                self.changes.push(StrokeChange::Removed { key });
+            }
+        }
         Arc::make_mut(&mut self.stroke_components).clear();
         Arc::make_mut(&mut self.trash_components).clear();
         Arc::make_mut(&mut self.selection_components).clear();
@@ -367,5 +408,85 @@ impl StrokeStore {
         self.key_tree.clear();
 
         widget_flags
+    }
+
+    pub(crate) fn set_change_feed_enabled(&mut self, enabled: bool) {
+        self.change_feed_enabled = enabled;
+        if !enabled {
+            self.changes.clear();
+        }
+    }
+
+    pub(crate) fn drain_changes(&mut self) -> Vec<StrokeChange> {
+        std::mem::take(&mut self.changes)
+    }
+
+    pub(crate) fn push_change(&mut self, change: StrokeChange) {
+        if self.change_feed_enabled && !self.suppress_changes {
+            self.changes.push(change);
+        }
+    }
+
+    pub(crate) fn set_suppress_changes(&mut self, suppress: bool) -> bool {
+        std::mem::replace(&mut self.suppress_changes, suppress)
+    }
+
+    pub(crate) fn with_suppressed_changes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.suppress_changes;
+        self.suppress_changes = true;
+        let res = f(self);
+        self.suppress_changes = prev;
+        res
+    }
+
+    pub(crate) fn emit_laser_started(
+        &mut self,
+        start: rnote_compose::penpath::Element,
+        color: [u8; 4],
+        width: f32,
+    ) {
+        self.push_change(StrokeChange::LaserStarted {
+            start,
+            color,
+            width,
+        });
+    }
+
+    pub(crate) fn emit_laser_appended(&mut self, segments: Vec<rnote_compose::penpath::Segment>) {
+        if !segments.is_empty() {
+            self.push_change(StrokeChange::LaserAppended { segments });
+        }
+    }
+
+    fn emit_history_diff(&mut self, target: &HistoryEntry) {
+        let is_live_in = |strokes: &SlotMap<StrokeKey, Arc<Stroke>>,
+                          trash: &SecondaryMap<StrokeKey, Arc<TrashComponent>>,
+                          key: StrokeKey| {
+            strokes.contains_key(key) && !trash.get(key).is_some_and(|t| t.trashed)
+        };
+
+        for (key, old_arc) in self.stroke_components.iter() {
+            let old_live = !self.trashed(key).unwrap_or(false);
+            let new_live = is_live_in(&target.stroke_components, &target.trash_components, key);
+            match (old_live, new_live) {
+                (true, false) => self.changes.push(StrokeChange::Removed { key }),
+                (false, true) => self.changes.push(StrokeChange::Restored { key }),
+                (true, true) => {
+                    if let Some(new_arc) = target.stroke_components.get(key)
+                        && !Arc::ptr_eq(old_arc, new_arc)
+                    {
+                        self.changes.push(StrokeChange::Edited { key });
+                    }
+                }
+                (false, false) => {}
+            }
+        }
+        for key in target.stroke_components.keys() {
+            if !self.stroke_components.contains_key(key)
+                && is_live_in(&target.stroke_components, &target.trash_components, key)
+            {
+                self.changes.push(StrokeChange::Inserted { key });
+            }
+        }
     }
 }

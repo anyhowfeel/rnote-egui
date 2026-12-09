@@ -66,7 +66,7 @@ impl Buildable for EllipseBuilder {
         )
     }
 
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64) {
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64) {
         cx.save().unwrap();
         let ellipse = self.state_as_ellipse();
         ellipse.draw_composed(cx, style);

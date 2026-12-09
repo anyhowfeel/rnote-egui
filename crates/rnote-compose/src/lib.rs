@@ -19,6 +19,8 @@ pub mod ext;
 pub mod penevent;
 /// module for pen paths
 pub mod penpath;
+/// recognition of gestures and shapes in freehand input
+pub mod recognition;
 /// utilities for serializing / deserializing
 pub mod serialize;
 /// module for shapes

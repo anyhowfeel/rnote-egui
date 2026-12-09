@@ -2,10 +2,9 @@
 use super::content::GeneratedContentImages;
 use super::resize::{ImageSizeOption, calculate_resize_ratio};
 use super::{Content, Stroke};
-use crate::Image;
 use crate::document::Format;
 use crate::engine::import::{PdfImportPageSpacing, PdfImportPrefs};
-use crate::svg::USVG_FONTDB;
+use crate::typeset::{self, Formula};
 use crate::{Drawable, Svg};
 use anyhow::anyhow;
 use hayro::{hayro_interpret, hayro_syntax};
@@ -14,6 +13,7 @@ use p2d::bounding_volume::Aabb;
 use p2d::glamx::DAffine2;
 use p2d::math::Vector2;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rnote_compose::Color;
 use rnote_compose::Transformable;
 use rnote_compose::ext::{AabbExt, DAffine2Ext};
 use rnote_compose::shapes::Rectangle;
@@ -21,6 +21,9 @@ use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// The size formulas are typeset at, before any scaling.
+const FORMULA_FONT_SIZE: f64 = 32.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename = "vectorimage")]
@@ -34,6 +37,9 @@ pub struct VectorImage {
     pub intrinsic_size: Vector2,
     #[serde(rename = "rectangle")]
     pub rectangle: Rectangle,
+    /// Present if the image is a typeset formula.
+    #[serde(rename = "formula", skip_serializing_if = "Option::is_none")]
+    pub formula: Option<Formula>,
 }
 
 impl Default for VectorImage {
@@ -42,6 +48,7 @@ impl Default for VectorImage {
             svg_data: String::default(),
             intrinsic_size: Vector2::ZERO,
             rectangle: Rectangle::default(),
+            formula: None,
         }
     }
 }
@@ -81,31 +88,23 @@ impl Content for VectorImage {
         _viewport: Aabb,
         image_scale: f64,
     ) -> Result<GeneratedContentImages, anyhow::Error> {
-        let bounds = self.bounds();
         // always generate full stroke images for vectorimages, they are too expensive to be repeatedly rendered
-        Ok(GeneratedContentImages::Full(vec![Image::gen_with_piet(
-            |piet_cx| self.draw(piet_cx, image_scale),
-            bounds,
-            image_scale,
-        )?]))
+        // Rasterized directly, drawing a rasterization into another image would blur it
+        Ok(GeneratedContentImages::Full(vec![
+            self.gen_svg()?.gen_image(image_scale)?,
+        ]))
     }
 
     fn update_geometry(&mut self) {}
 }
 
-// Because it is currently not possible to render SVGs directly with piet, the default gen_svg() implementation is
-// overwritten and called in `draw()` and `draw_to_cairo()`. There the rsvg renderer is used to generate bitmap
-// images. This way it is ensured that an actual Svg is generated when calling `gen_svg()`, but it is also possible to
-// to be drawn to piet.
+// piet can not draw Svgs, so `draw()` rasterizes the Svg from the overridden `gen_svg()`,
+// which keeps the actual vector data for exports.
 impl Drawable for VectorImage {
     fn draw(&self, cx: &mut impl piet::RenderContext, image_scale: f64) -> anyhow::Result<()> {
         let image = self.gen_svg()?.gen_image(image_scale)?;
         // image_scale does not have a meaning here
         image.draw(cx, image_scale)
-    }
-
-    fn draw_to_cairo(&self, cx: &cairo::Context, _image_scale: f64) -> anyhow::Result<()> {
-        self.gen_svg()?.draw_to_cairo(cx)
     }
 }
 
@@ -155,13 +154,7 @@ impl VectorImage {
             indent: xmlwriter::Indent::None,
             attributes_indent: xmlwriter::Indent::None,
         };
-        let svg_tree = usvg::Tree::from_str(
-            svg_data,
-            &usvg::Options {
-                fontdb: Arc::clone(&USVG_FONTDB),
-                ..Default::default()
-            },
-        )?;
+        let svg_tree = rnote_render::parse_svg(svg_data)?;
 
         let intrinsic_size = Vector2::new(
             svg_tree.size().width() as f64,
@@ -202,7 +195,42 @@ impl VectorImage {
             svg_data,
             intrinsic_size,
             rectangle,
+            formula: None,
         })
+    }
+
+    /// The typeset formula at its original size.
+    pub fn from_formula(formula: Formula) -> anyhow::Result<Self> {
+        let svg = typeset::latex_to_svg(&formula.latex, FORMULA_FONT_SIZE, formula.color)?;
+        let image = Self::from_svg_str(&svg, Vector2::ZERO, ImageSizeOption::RespectOriginalSize)?;
+        Ok(Self {
+            formula: Some(formula),
+            ..image
+        })
+    }
+
+    /// Replaces the content with the formula, keeping the center, rotation and glyph size.
+    pub fn set_formula(&mut self, formula: Formula) -> anyhow::Result<()> {
+        let typeset = Self::from_formula(formula)?;
+        let scale = self.rectangle.cuboid.half_extents / self.intrinsic_size;
+        self.rectangle.cuboid = p2d::shape::Cuboid::new(typeset.intrinsic_size * scale);
+        self.svg_data = typeset.svg_data;
+        self.intrinsic_size = typeset.intrinsic_size;
+        self.formula = typeset.formula;
+        Ok(())
+    }
+
+    /// Changes the color of a formula, other images have fixed colors.
+    ///
+    /// Returns true if the image was modified.
+    pub fn recolor_formula(&mut self, recolor: impl FnOnce(Color) -> Color) -> bool {
+        let Some(mut formula) = self.formula.clone() else {
+            return false;
+        };
+        formula.color = recolor(formula.color);
+        self.set_formula(formula)
+            .inspect_err(|e| tracing::error!("recoloring a formula failed, Err: {e:?}"))
+            .is_ok()
     }
 
     pub fn from_pdf_bytes(

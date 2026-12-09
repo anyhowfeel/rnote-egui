@@ -45,5 +45,5 @@ pub trait Buildable: std::fmt::Debug {
     fn bounds(&self, style: &Style, zoom: f64) -> Option<Aabb>;
 
     /// Draw with a style.
-    fn draw_styled(&self, cx: &mut piet_cairo::CairoRenderContext, style: &Style, zoom: f64);
+    fn draw_styled(&self, cx: &mut rnote_render::RenderCx, style: &Style, zoom: f64);
 }

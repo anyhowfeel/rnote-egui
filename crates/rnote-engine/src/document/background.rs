@@ -54,10 +54,6 @@ impl TryFrom<u32> for PatternStyle {
 
 /// 3_f64.sqrt()
 const SQRT_THREE: f64 = 1.7320508075688772;
-/// 3_f64.sqrt() / 2_f64
-const HALF_SQRT_THREE: f64 = SQRT_THREE / 2_f64;
-/// 3_f64.sqrt() / 4_f64
-const QUARTER_SQRT_THREE: f64 = SQRT_THREE / 4_f64;
 
 fn gen_hline_pattern(
     bounds: Aabb,
@@ -160,6 +156,7 @@ fn gen_dots_pattern(
 ) -> svg::node::element::Element {
     let pattern_id = rnote_compose::utils::svg_random_id_prefix() + "_bg_dots_pattern";
 
+    let radius = dots_width * 0.5;
     let pattern = element::Definitions::new().add(
         element::Pattern::new()
             .set("id", pattern_id.as_str())
@@ -170,15 +167,12 @@ fn gen_dots_pattern(
             .set("patternUnits", "userSpaceOnUse")
             .set("patternContentUnits", "userSpaceOnUse")
             .add(
-                element::Rectangle::new()
+                element::Circle::new()
                     .set("stroke", "none")
                     .set("fill", color.to_css_color_attr())
-                    .set("x", 0_f64)
-                    .set("y", 0_f64)
-                    .set("width", dots_width)
-                    .set("height", dots_width)
-                    .set("rx", dots_width / 3.0)
-                    .set("ry", dots_width / 3.0),
+                    .set("cx", radius)
+                    .set("cy", radius)
+                    .set("r", radius),
             ),
     );
 
@@ -280,26 +274,7 @@ fn gen_iso_dots_pattern(
     let pattern_id = rnote_compose::utils::svg_random_id_prefix() + "_bg_iso_dots_pattern";
     let pattern_width = calc_width_iso_pattern(spacing);
 
-    let hexagon_path = |x_offset: f64, y_offset: f64| {
-        element::path::Data::new()
-            .move_to((
-                x_offset + QUARTER_SQRT_THREE * hexagon_height,
-                y_offset + hexagon_height,
-            ))
-            .line_to((
-                x_offset + HALF_SQRT_THREE * hexagon_height,
-                y_offset + 0.75 * hexagon_height,
-            ))
-            .line_to((
-                x_offset + HALF_SQRT_THREE * hexagon_height,
-                y_offset + 0.25 * hexagon_height,
-            ))
-            .line_to((x_offset + QUARTER_SQRT_THREE * hexagon_height, y_offset))
-            .line_to((x_offset, y_offset + 0.25 * hexagon_height))
-            .line_to((x_offset, y_offset + 0.75 * hexagon_height))
-            .close()
-    };
-
+    let radius = hexagon_height * 0.5;
     let pattern = element::Definitions::new().add(
         element::Pattern::new()
             .set("id", pattern_id.as_str())
@@ -310,16 +285,20 @@ fn gen_iso_dots_pattern(
             .set("patternUnits", "userSpaceOnUse")
             .set("patternContentUnits", "userSpaceOnUse")
             .add(
-                element::Path::new()
+                element::Circle::new()
                     .set("stroke", "none")
                     .set("fill", color.to_css_color_attr())
-                    .set("d", hexagon_path(0.0, 0.0)),
+                    .set("cx", radius)
+                    .set("cy", radius)
+                    .set("r", radius),
             )
             .add(
-                element::Path::new()
+                element::Circle::new()
                     .set("stroke", "none")
                     .set("fill", color.to_css_color_attr())
-                    .set("d", hexagon_path(pattern_width * 0.5, spacing * 0.5)),
+                    .set("cx", pattern_width * 0.5 + radius)
+                    .set("cy", spacing * 0.5 + radius)
+                    .set("r", radius),
             ),
     );
 
@@ -491,16 +470,5 @@ impl Background {
         let tile_bounds = Aabb::new(Vector2::ZERO, self.tile_size());
         self.gen_svg(tile_bounds, true, false)?
             .gen_image(image_scale)
-    }
-
-    pub(crate) fn draw_to_cairo(
-        &self,
-        cx: &cairo::Context,
-        bounds: Aabb,
-        with_pattern: bool,
-        optimize_printing: bool,
-    ) -> anyhow::Result<()> {
-        self.gen_svg(bounds, with_pattern, optimize_printing)?
-            .draw_to_cairo(cx)
     }
 }

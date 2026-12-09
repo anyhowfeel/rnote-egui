@@ -24,7 +24,7 @@ use self::maj0min15::RnoteFileMaj0Min15;
 use super::{FileFormatLoader, FileFormatSaver};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::Write;
 use tracing::debug;
 
 /// Compress bytes with gzip.
@@ -36,31 +36,7 @@ fn compress_to_gzip(to_compress: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
 
 /// Decompress from gzip.
 fn decompress_from_gzip(compressed: &[u8]) -> Result<Vec<u8>, anyhow::Error> {
-    // Optimization for the gzip format, defined by RFC 1952
-    // capacity of the vector defined by the size of the uncompressed data
-    // given in little endian format, by the last 4 bytes of "compressed"
-    //
-    //   ISIZE (Input SIZE)
-    //     This contains the size of the original (uncompressed) input data modulo 2^32.
-    let mut bytes: Vec<u8> = {
-        let mut decompressed_size: [u8; 4] = [0; 4];
-        let idx_start = compressed
-            .len()
-            .checked_sub(4)
-            // only happens if the file has less than 4 bytes
-            .ok_or_else(|| {
-                anyhow::anyhow!("Invalid file")
-                    .context("Failed to get the size of the decompressed data")
-            })?;
-        decompressed_size.copy_from_slice(&compressed[idx_start..]);
-        // u32 -> usize to avoid issues on 32-bit architectures
-        // also more reasonable since the uncompressed size is given by 4 bytes
-        Vec::with_capacity(u32::from_le_bytes(decompressed_size) as usize)
-    };
-
-    let mut decoder = flate2::read::MultiGzDecoder::new(compressed);
-    decoder.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    super::decompress_gzip_capped(compressed, super::MAX_DECOMPRESSED_SIZE)
 }
 
 /// The rnote file wrapper.

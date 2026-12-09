@@ -158,6 +158,25 @@ impl PenPath {
             .collect()
     }
 
+    /// Returns segment indices whose hitboxes intersect a circle of `radius` around `center`,
+    /// accounting for `loosened` stroke half-width with Euclidean distance.
+    pub fn hittest_circle(&self, center: Vector2, radius: f64, loosened: f64) -> Vec<usize> {
+        let total_r_sq = (radius + loosened).powi(2);
+        self.hitboxes_w_segs_indices()
+            .into_iter()
+            .filter_map(|(i, seg_hitboxes)| {
+                seg_hitboxes
+                    .into_iter()
+                    .any(|hitbox| {
+                        let dx = center[0] - center[0].clamp(hitbox.mins[0], hitbox.maxs[0]);
+                        let dy = center[1] - center[1].clamp(hitbox.mins[1], hitbox.maxs[1]);
+                        dx * dx + dy * dy <= total_r_sq
+                    })
+                    .then_some(i?)
+            })
+            .collect()
+    }
+
     fn hitboxes_w_segs_indices(&self) -> Vec<(Option<usize>, Vec<Aabb>)> {
         let mut hitboxes = Vec::with_capacity(self.segments.len());
         if self.segments.is_empty() {
@@ -260,6 +279,41 @@ impl PenPath {
                 ),
             }),
         )
+    }
+}
+
+/// The length of traced segments. Short ones are drawn smoothly and can be erased precisely.
+const TRACE_SEGMENT_LENGTH: f64 = 1.0;
+/// The precision in document units to which curves are traced.
+const TRACE_TOLERANCE: f64 = 0.1;
+
+impl PenPath {
+    /// Pen paths of constant pressure following every part of the path.
+    pub fn trace(path: kurbo::BezPath) -> Vec<Self> {
+        let mut parts: Vec<Vec<kurbo::Point>> = Vec::new();
+        kurbo::flatten(path, TRACE_TOLERANCE, |element| {
+            let end = match element {
+                kurbo::PathEl::MoveTo(start) => return parts.push(vec![start]),
+                kurbo::PathEl::ClosePath => parts.last().and_then(|points| points.first()).copied(),
+                element => element.end_point(),
+            };
+            let Some((points, end)) = parts.last_mut().zip(end) else {
+                return;
+            };
+            let Some(&from) = points.last() else {
+                return;
+            };
+            let steps = (from.distance(end) / TRACE_SEGMENT_LENGTH).ceil().max(1.0);
+            points.extend((1..=steps as usize).map(|step| from.lerp(end, step as f64 / steps)));
+        });
+        parts
+            .into_iter()
+            .filter_map(|points| {
+                Self::try_from_elements(points.into_iter().map(|point| {
+                    Element::new(Vector2::from_kurbo_point(point), Element::PRESSURE_DEFAULT)
+                }))
+            })
+            .collect()
     }
 }
 

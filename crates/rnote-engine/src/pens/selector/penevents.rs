@@ -27,6 +27,17 @@ impl Selector {
         let mut widget_flags = WidgetFlags::default();
         self.pos = Some(element.pos);
 
+        if self.awaiting_up_to_finish {
+            return (
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::InProgress,
+                },
+                widget_flags,
+            );
+        }
+
         let event_result = match &mut self.state {
             SelectorState::Idle => {
                 // Deselect on start
@@ -77,7 +88,7 @@ impl Selector {
                 selection,
                 selection_bounds,
             } => {
-                let mut progress = PenProgress::InProgress;
+                let progress = PenProgress::InProgress;
 
                 match modify_state {
                     ModifyState::Idle => {
@@ -198,11 +209,11 @@ impl Selector {
                                 snap_corner,
                             };
                         } else {
-                            // when clicking outside the selection bounds, reset
+                            // Wait for pen-up before finishing so the deselecting tap
+                            // does not draw a stray dot with the restored pen.
                             engine_view.store.set_selected_keys(selection, false);
                             self.state = SelectorState::Idle;
-
-                            progress = PenProgress::Finished;
+                            self.awaiting_up_to_finish = true;
                         }
                     }
                     ModifyState::Translate {
@@ -223,7 +234,7 @@ impl Selector {
 
                         let offset = engine_view.document.snap_position(
                             snap_corner_pos + (element.pos - *current_pos),
-                            engine_view.config,
+                            engine_view.config.snap_positions,
                         ) - snap_corner_pos;
 
                         if offset.length()
@@ -289,12 +300,13 @@ impl Selector {
                         start_pos,
                         last_rendered_bounds,
                     } => {
+                        // Ctrl temporarily does the opposite of the setting
                         let lock_aspectratio = engine_view
                             .config
                             .pens_config
                             .selector_config
                             .resize_lock_aspectratio
-                            || modifier_keys.contains(&ModifierKey::KeyboardCtrl);
+                            != modifier_keys.contains(&ModifierKey::KeyboardCtrl);
                         let snap_corner_pos = match from_corner {
                             ResizeCorner::TopLeft => start_bounds.mins,
                             ResizeCorner::TopRight => {
@@ -319,7 +331,7 @@ impl Selector {
                         if !lock_aspectratio {
                             offset_to_start = engine_view.document.snap_position(
                                 snap_corner_pos + offset_to_start,
-                                engine_view.config,
+                                engine_view.config.snap_positions,
                             ) - snap_corner_pos;
                         }
                         offset_to_start = match from_corner {
@@ -412,6 +424,18 @@ impl Selector {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
         self.pos = Some(element.pos);
+
+        if self.awaiting_up_to_finish {
+            self.awaiting_up_to_finish = false;
+            return (
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::Finished,
+                },
+                widget_flags,
+            );
+        }
 
         let event_result = match &mut self.state {
             SelectorState::Idle => EventResult {
@@ -749,6 +773,18 @@ impl Selector {
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
         self.pos = None;
+
+        if self.awaiting_up_to_finish {
+            self.awaiting_up_to_finish = false;
+            return (
+                EventResult {
+                    handled: true,
+                    propagate: EventPropagation::Stop,
+                    progress: PenProgress::Finished,
+                },
+                widget_flags,
+            );
+        }
 
         let event_result = match &mut self.state {
             SelectorState::Idle => EventResult {

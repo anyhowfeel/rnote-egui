@@ -4,11 +4,14 @@ use anyhow::Context;
 use geo::line_string;
 use hayro::hayro_syntax;
 use p2d::bounding_volume::Aabb;
-#[cfg(feature = "ui")]
-use p2d::glamx::DAffine2;
 use p2d::math::Vector2;
 use rnote_compose::Color;
 use std::{io::Write, ops::Range};
+
+/// Trait for types which hold configuration needed for engine snapshots
+pub trait Snapshotable {
+    fn extract_snapshot_data(&self) -> Self;
+}
 
 pub const fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -69,19 +72,6 @@ pub fn convert_coord_dpi(coord: Vector2, current_dpi: f64, target_dpi: f64) -> V
     (coord / current_dpi) * target_dpi
 }
 
-#[cfg(feature = "ui")]
-pub fn affine_to_gsk(affine: &DAffine2) -> gtk4::gsk::Transform {
-    let array = affine.to_cols_array_2d();
-    gtk4::gsk::Transform::new().matrix(&gtk4::graphene::Matrix::from_2d(
-        array[0][0],
-        array[0][1],
-        array[1][0],
-        array[1][1],
-        array[2][0],
-        array[2][1],
-    ))
-}
-
 /// Convert an [Aabb] to [`geo::Polygon<f64>`]
 pub fn p2d_aabb_to_geo_polygon(aabb: Aabb) -> geo::Polygon<f64> {
     let line_string = line_string![
@@ -105,18 +95,17 @@ where
     }
 }
 
-/// (De)Serialize a [glib::Bytes] with base64 encoding
-pub mod glib_bytes_base64 {
+/// (De)Serialize shared bytes with base64 encoding.
+pub mod arc_bytes_base64 {
     use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
 
-    /// Serialize a [`Vec<u8>`] as base64 encoded
-    pub fn serialize<S: Serializer>(v: &glib::Bytes, s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(v: &Arc<[u8]>, s: S) -> Result<S::Ok, S::Error> {
         rnote_compose::serialize::sliceu8_base64::serialize(v, s)
     }
 
-    /// Deserialize base64 encoded [glib::Bytes]
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<glib::Bytes, D::Error> {
-        rnote_compose::serialize::sliceu8_base64::deserialize(d).map(glib::Bytes::from_owned)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[u8]>, D::Error> {
+        rnote_compose::serialize::sliceu8_base64::deserialize(d).map(Arc::from)
     }
 }
 
@@ -153,7 +142,7 @@ where
 
     // Finally, we persist the temporary file to the target filepath, if a file
     // preexists at this location, it will be atomically replaced by our new file.
-    let _ = temp_file.persist(filepath).context(format!(
+    temp_file.persist(filepath).context(format!(
         "Failed to persist temporary file to '{}'",
         filepath.display()
     ))?;

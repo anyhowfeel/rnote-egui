@@ -47,7 +47,8 @@ impl TryFrom<u32> for SelectorStyle {
 pub struct SelectorConfig {
     #[serde(rename = "style")]
     pub style: SelectorStyle,
-    #[serde(rename = "resize_lock_aspectratio")]
+    // Renamed so that configs saved while unlocked was the default pick up the new one
+    #[serde(rename = "resize_keep_aspectratio")]
     pub resize_lock_aspectratio: bool,
 }
 
@@ -55,7 +56,7 @@ impl Default for SelectorConfig {
     fn default() -> Self {
         Self {
             style: SelectorStyle::default(),
-            resize_lock_aspectratio: false,
+            resize_lock_aspectratio: true,
         }
     }
 }

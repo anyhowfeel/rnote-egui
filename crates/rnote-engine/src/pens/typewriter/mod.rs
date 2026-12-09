@@ -16,11 +16,9 @@ use p2d::glamx::DAffine2;
 use p2d::math::Vector2;
 use piet::RenderContext;
 use rnote_compose::EventResult;
-use rnote_compose::color;
 use rnote_compose::ext::{AabbExt, Vector2Ext};
 use rnote_compose::penevent::{PenEvent, PenProgress, PenState};
 use rnote_compose::shapes::Shapeable;
-use rnote_compose::style::indicators;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tracing::error;
@@ -111,22 +109,28 @@ impl DrawableOnDoc for Typewriter {
                         .font_size,
                 ),
             )),
-            TypewriterState::Modifying { stroke_key, .. } => {
+            TypewriterState::Modifying {
+                stroke_key,
+                modify_state,
+                ..
+            } => {
                 if let Some(Stroke::TextStroke(textstroke)) =
                     engine_view.store.get_stroke_ref(*stroke_key)
                 {
-                    let text_rect = Self::text_rect_bounds(
-                        engine_view
-                            .config
-                            .pens_config
-                            .typewriter_config
-                            .text_width(),
-                        textstroke,
-                    );
-                    let typewriter_bounds = text_rect.extend_by(
-                        Self::TRANSLATE_NODE_SIZE.maxs(&Self::ADJUST_TEXT_WIDTH_NODE_SIZE)
-                            / total_zoom,
-                    );
+                    let text_width = engine_view
+                        .config
+                        .pens_config
+                        .typewriter_config
+                        .text_width();
+                    let mut text_rect = Self::text_rect_bounds(text_width, textstroke);
+                    if matches!(modify_state, ModifyState::AdjustTextWidth { .. }) {
+                        text_rect.maxs.x = text_rect.mins.x + text_width;
+                    }
+                    let pad = Self::TRANSLATE_NODE_SIZE.maxs(&Self::ADJUST_TEXT_WIDTH_NODE_SIZE)
+                        + Vector2::splat(
+                            Self::TEXT_OUTLINE_PADDING + Self::TEXT_OUTLINE_STROKE_WIDTH,
+                        );
+                    let typewriter_bounds = text_rect.extend_by(pad / total_zoom);
 
                     Some(typewriter_bounds)
                 } else {
@@ -138,20 +142,35 @@ impl DrawableOnDoc for Typewriter {
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let total_zoom = engine_view.camera.total_zoom();
 
-        let draw_text_outline = |cx: &mut piet_cairo::CairoRenderContext, bounds: Aabb| {
+        let draw_text_outline = |cx: &mut rnote_render::RenderCx, bounds: Aabb| {
             let stroke_width = Self::TEXT_OUTLINE_STROKE_WIDTH / total_zoom;
 
             cx.stroke(
-                bounds.tightened(stroke_width * 0.5).to_kurbo_rect(),
+                bounds
+                    .loosened(Self::TEXT_OUTLINE_PADDING / total_zoom)
+                    .to_kurbo_rect(),
                 &Self::TEXT_OUTLINE_COLOR,
                 stroke_width,
             );
+        };
+
+        let draw_handle = |cx: &mut rnote_render::RenderCx, center: Vector2, active: bool| {
+            let half = Vector2::splat(Self::HANDLE_SIZE * 0.5 / total_zoom);
+            let square = Aabb::from_half_extents(center, half).to_kurbo_rect();
+            let fill = if active {
+                Self::TEXT_OUTLINE_COLOR
+            } else {
+                piet::Color::WHITE
+            };
+            cx.fill(square, &fill);
+            let width = Self::TEXT_OUTLINE_STROKE_WIDTH / total_zoom;
+            cx.stroke(square, &Self::TEXT_OUTLINE_COLOR, width);
         };
 
         match &self.state {
@@ -194,7 +213,11 @@ impl DrawableOnDoc for Typewriter {
                         .pens_config
                         .typewriter_config
                         .text_width();
-                    let text_bounds = Self::text_rect_bounds(text_width, textstroke);
+                    let mut text_bounds = Self::text_rect_bounds(text_width, textstroke);
+                    // While its width is dragged, the frame shows where lines wrap.
+                    if matches!(modify_state, ModifyState::AdjustTextWidth { .. }) {
+                        text_bounds.maxs.x = text_bounds.mins.x + text_width;
+                    }
 
                     // Draw text outline
                     draw_text_outline(cx, text_bounds);
@@ -226,9 +249,10 @@ impl DrawableOnDoc for Typewriter {
                     }
 
                     // Draw the text width adjust node
+                    let frame_width = text_bounds.extents().x;
                     let adjust_text_width_node_bounds = Self::adjust_text_width_node_bounds(
                         text_bounds.mins,
-                        text_width,
+                        frame_width,
                         engine_view.camera,
                     );
                     let adjust_text_width_node_state = match modify_state {
@@ -247,17 +271,14 @@ impl DrawableOnDoc for Typewriter {
                         _ => PenState::Up,
                     };
 
-                    indicators::draw_triangular_node(
+                    draw_handle(
                         cx,
-                        adjust_text_width_node_state,
                         Self::adjust_text_width_node_center(
                             text_bounds.mins,
-                            text_width,
+                            frame_width,
                             engine_view.camera,
                         ),
-                        Self::ADJUST_TEXT_WIDTH_NODE_SIZE / total_zoom,
-                        total_zoom,
-                        piet::Color::from(engine_view.document.config.background.color),
+                        !matches!(adjust_text_width_node_state, PenState::Up),
                     );
 
                     // Draw the translate Node
@@ -280,12 +301,10 @@ impl DrawableOnDoc for Typewriter {
                             _ => PenState::Up,
                         };
 
-                        indicators::draw_rectangular_node(
+                        draw_handle(
                             cx,
-                            translate_node_state,
-                            translate_node_bounds,
-                            total_zoom,
-                            piet::Color::from(engine_view.document.config.background.color),
+                            translate_node_bounds.center(),
+                            !matches!(translate_node_state, PenState::Up),
                         );
                     }
                 }
@@ -595,11 +614,17 @@ impl Typewriter {
     /// The text width when the typewriter is in `Start` state.
     const STATE_START_TEXT_WIDTH: f64 = 10.0;
     /// The outline stroke width when drawing a text box outline
-    const TEXT_OUTLINE_STROKE_WIDTH: f64 = 2.0;
+    const TEXT_OUTLINE_STROKE_WIDTH: f64 = 1.5;
+    const HANDLE_SIZE: f64 = 8.0;
     /// The time for the cursor blink.
     const BLINK_TIME: Duration = Duration::from_millis(800);
     /// The outline color when drawing a text box outline
-    const TEXT_OUTLINE_COLOR: piet::Color = color::GNOME_BRIGHTS[4].with_a8(240);
+    const TEXT_OUTLINE_COLOR: piet::Color = piet::Color::rgb8(0x0D, 0x99, 0xFF);
+    const TEXT_OUTLINE_PADDING: f64 = 4.0;
+
+    pub(crate) fn start_at(&mut self, pos: Vector2) {
+        self.state = TypewriterState::Start(pos);
+    }
 
     pub(crate) fn toggle_cursor_visibility(&mut self) {
         self.cursor_visible = !self.cursor_visible;
@@ -632,9 +657,17 @@ impl Typewriter {
     }
 
     /// The bounds of the text rect enclosing the textstroke.
+    /// The frame hugs left aligned text; other alignments are placed within the wrap width.
     fn text_rect_bounds(text_width: f64, textstroke: &TextStroke) -> Aabb {
         let origin = textstroke.affine.translation;
-        Aabb::new(origin, Vector2::new(origin[0] + text_width, origin[1]))
+        let min_width = if textstroke.text_style.alignment
+            == crate::strokes::textstroke::TextAlignment::Start
+        {
+            Self::STATE_START_TEXT_WIDTH
+        } else {
+            text_width
+        };
+        Aabb::new(origin, Vector2::new(origin[0] + min_width, origin[1]))
             .merged(&textstroke.bounds())
     }
 
@@ -971,7 +1004,6 @@ impl Typewriter {
     }
 }
 
-#[cfg(feature = "ui")]
 fn play_sound(
     keyboard_key: Option<rnote_compose::penevent::KeyboardKey>,
     audioplayer: &mut Option<crate::AudioPlayer>,

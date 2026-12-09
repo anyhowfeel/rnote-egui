@@ -35,7 +35,7 @@ impl Typewriter {
                 let mut new_state = TypewriterState::Start(
                     engine_view
                         .document
-                        .snap_position(element.pos, engine_view.config),
+                        .snap_position(element.pos, engine_view.config.snap_positions),
                 );
 
                 if let Some(&stroke_key) = engine_view
@@ -127,7 +127,7 @@ impl Typewriter {
                                 };
                             } else if Self::adjust_text_width_node_bounds(
                                 Self::text_rect_bounds(text_width, textstroke).mins,
-                                text_width,
+                                Self::text_rect_bounds(text_width, textstroke).extents().x,
                                 engine_view.camera,
                             )
                             .contains_local_point(element.pos)
@@ -135,7 +135,11 @@ impl Typewriter {
                                 // switch to adjust text width
                                 self.state = TypewriterState::Modifying {
                                     modify_state: ModifyState::AdjustTextWidth {
-                                        start_text_width: text_width,
+                                        start_text_width: Self::text_rect_bounds(
+                                            text_width, textstroke,
+                                        )
+                                        .extents()
+                                        .x,
                                         start_pos: element.pos,
                                         current_pos: element.pos,
                                     },
@@ -291,7 +295,7 @@ impl Typewriter {
                             let snap_corner_pos = textstroke_bounds.mins;
                             let offset = engine_view.document.snap_position(
                                 snap_corner_pos + (element.pos - *current_pos),
-                                engine_view.config,
+                                engine_view.config.snap_positions,
                             ) - snap_corner_pos;
 
                             if offset.length()
@@ -348,10 +352,11 @@ impl Typewriter {
                                 .typewriter_config
                                 .set_text_width(new_text_width);
                             textstroke.text_style.set_max_width(Some(new_text_width));
+                            engine_view.store.update_geometry_for_stroke(*stroke_key);
                             engine_view.store.regenerate_rendering_for_stroke(
                                 *stroke_key,
                                 engine_view.camera.viewport(),
-                                engine_view.camera.image_scale(),
+                                engine_view.camera.total_zoom() * engine_view.camera.scale_factor(),
                             );
 
                             *current_pos = element.pos;
@@ -534,6 +539,7 @@ impl Typewriter {
             .text_style
             .clone();
 
+        let mut finish_editing = false;
         let event_result = match &mut self.state {
             TypewriterState::Idle => EventResult {
                 handled: false,
@@ -541,7 +547,6 @@ impl Typewriter {
                 progress: PenProgress::Idle,
             },
             TypewriterState::Start(pos) => {
-                #[cfg(feature = "ui")]
                 super::play_sound(Some(keyboard_key), engine_view.audioplayer);
 
                 match keyboard_key {
@@ -580,6 +585,15 @@ impl Typewriter {
                             progress: PenProgress::InProgress,
                         }
                     }
+                    KeyboardKey::Escape => {
+                        self.state = TypewriterState::Idle;
+                        widget_flags.redraw = true;
+                        EventResult {
+                            handled: true,
+                            propagate: EventPropagation::Stop,
+                            progress: PenProgress::Finished,
+                        }
+                    }
                     _ => EventResult {
                         handled: false,
                         propagate: EventPropagation::Proceed,
@@ -595,7 +609,6 @@ impl Typewriter {
             } => {
                 match modify_state {
                     ModifyState::Idle => {
-                        #[cfg(feature = "ui")]
                         super::play_sound(Some(keyboard_key), engine_view.audioplayer);
 
                         if let Some(Stroke::TextStroke(textstroke)) =
@@ -679,14 +692,33 @@ impl Typewriter {
                                         progress: PenProgress::InProgress,
                                     }
                                 }
-                                KeyboardKey::CarriageReturn | KeyboardKey::Linefeed => {
-                                    textstroke.insert_text_after_cursor("\n", cursor);
-                                    update_stroke(engine_view.store, true);
-
+                                KeyboardKey::Escape => {
+                                    finish_editing = true;
+                                    widget_flags.redraw = true;
                                     EventResult {
                                         handled: true,
                                         propagate: EventPropagation::Stop,
-                                        progress: PenProgress::InProgress,
+                                        progress: PenProgress::Finished,
+                                    }
+                                }
+                                KeyboardKey::CarriageReturn | KeyboardKey::Linefeed => {
+                                    if modifier_keys.contains(&ModifierKey::KeyboardShift) {
+                                        textstroke.insert_text_after_cursor("\n", cursor);
+                                        update_stroke(engine_view.store, true);
+
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
+                                    } else {
+                                        finish_editing = true;
+                                        widget_flags.redraw = true;
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::Finished,
+                                        }
                                     }
                                 }
                                 KeyboardKey::Delete => {
@@ -878,7 +910,6 @@ impl Typewriter {
                         finished,
                         ..
                     } => {
-                        #[cfg(feature = "ui")]
                         super::play_sound(Some(keyboard_key), engine_view.audioplayer);
 
                         if let Some(Stroke::TextStroke(textstroke)) =
@@ -1014,17 +1045,27 @@ impl Typewriter {
                                     }
                                 }
                                 KeyboardKey::CarriageReturn | KeyboardKey::Linefeed => {
-                                    textstroke.replace_text_between_selection_cursors(
-                                        cursor,
-                                        selection_cursor,
-                                        "\n",
-                                    );
-                                    update_stroke(engine_view.store);
-                                    quit_selecting = true;
-                                    EventResult {
-                                        handled: true,
-                                        propagate: EventPropagation::Stop,
-                                        progress: PenProgress::InProgress,
+                                    if modifier_keys.contains(&ModifierKey::KeyboardShift) {
+                                        textstroke.replace_text_between_selection_cursors(
+                                            cursor,
+                                            selection_cursor,
+                                            "\n",
+                                        );
+                                        update_stroke(engine_view.store);
+                                        quit_selecting = true;
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::InProgress,
+                                        }
+                                    } else {
+                                        finish_editing = true;
+                                        widget_flags.redraw = true;
+                                        EventResult {
+                                            handled: true,
+                                            propagate: EventPropagation::Stop,
+                                            progress: PenProgress::Finished,
+                                        }
                                     }
                                 }
                                 KeyboardKey::BackSpace | KeyboardKey::Delete => {
@@ -1099,6 +1140,9 @@ impl Typewriter {
                 }
             }
         };
+        if finish_editing {
+            self.state = TypewriterState::Idle;
+        }
 
         self.reset_blink();
 
@@ -1134,7 +1178,6 @@ impl Typewriter {
                 progress: PenProgress::Idle,
             },
             TypewriterState::Start(pos) => {
-                #[cfg(feature = "ui")]
                 super::play_sound(None, engine_view.audioplayer);
 
                 text_style.ranged_text_attributes.clear();
@@ -1177,7 +1220,6 @@ impl Typewriter {
             } => {
                 match modify_state {
                     ModifyState::Idle => {
-                        #[cfg(feature = "ui")]
                         super::play_sound(None, engine_view.audioplayer);
 
                         if let Some(Stroke::TextStroke(textstroke)) =
@@ -1220,7 +1262,6 @@ impl Typewriter {
                         finished,
                         ..
                     } => {
-                        #[cfg(feature = "ui")]
                         super::play_sound(None, engine_view.audioplayer);
 
                         if let Some(Stroke::TextStroke(textstroke)) =

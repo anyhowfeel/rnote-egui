@@ -2,12 +2,16 @@
 use super::{Stroke, StrokeKey, StrokeStore};
 use crate::Drawable;
 use crate::Image;
+use crate::engine::frame::{push_border, push_fill, push_image};
 use crate::engine::{EngineTask, EngineTaskSender};
 use crate::strokes::Content;
 use crate::strokes::content::GeneratedContentImages;
+use kurbo::Affine;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use rnote_compose::ext::AabbExt;
 use rnote_compose::shapes::Shapeable;
+use rnote_compose::{Color, color};
+use rnote_frame::{Blend, Frame, Texture};
 use tracing::error;
 
 /// The tolerance where check between scale-factors are considered "equal".
@@ -33,22 +37,68 @@ impl Default for RenderCompState {
     }
 }
 
+/// A rendered image of a stroke together with its texture for the frontend.
 #[derive(Debug, Clone)]
-pub struct RenderComponent {
-    pub(super) state: RenderCompState,
-    pub(super) images: Vec<Image>,
-    #[cfg(feature = "ui")]
-    pub(super) rendernodes: Vec<gtk4::gsk::RenderNode>,
+pub(crate) struct RenderedImage {
+    pub(crate) image: Image,
+    pub(crate) texture: Texture,
 }
 
-impl Default for RenderComponent {
-    fn default() -> Self {
-        Self {
-            state: RenderCompState::default(),
-            images: vec![],
-            #[cfg(feature = "ui")]
-            rendernodes: vec![],
+impl RenderedImage {
+    fn try_from_images(images: Vec<Image>) -> anyhow::Result<Vec<Self>> {
+        images
+            .into_iter()
+            .map(|image| {
+                Ok(Self {
+                    texture: image.to_texture()?,
+                    image,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RenderComponent {
+    pub(super) state: RenderCompState,
+    pub(super) images: Vec<RenderedImage>,
+    /// Identifies the newest render task, so results of superseded tasks are discarded.
+    pub(super) generation: u64,
+}
+
+impl RenderComponent {
+    fn replace_images(&mut self, images: GeneratedContentImages) {
+        let (images, state) = match images {
+            GeneratedContentImages::Partial { images, viewport } => {
+                (images, RenderCompState::ForViewport(viewport))
+            }
+            GeneratedContentImages::Full(images) => (images, RenderCompState::Complete),
+        };
+        match RenderedImage::try_from_images(images) {
+            Ok(images) => {
+                self.images = images;
+                self.state = state;
+            }
+            Err(e) => {
+                self.state = RenderCompState::Dirty;
+                error!("Creating textures failed while replacing rendering images, Err: {e:?}");
+            }
         }
+    }
+
+    fn append_images(&mut self, images: Vec<Image>) {
+        match RenderedImage::try_from_images(images) {
+            Ok(mut images) => self.images.append(&mut images),
+            Err(e) => {
+                self.state = RenderCompState::Dirty;
+                error!("Creating textures failed while appending rendering images, Err: {e:?}");
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.images.clear();
+        self.state = RenderCompState::Dirty;
     }
 }
 
@@ -83,6 +133,10 @@ impl StrokeStore {
         self.render_components
             .get(key)
             .map(|render_comp| render_comp.state)
+    }
+
+    pub(crate) fn render_generation(&self, key: StrokeKey) -> Option<u64> {
+        self.render_components.get(key).map(|c| c.generation)
     }
 
     pub(crate) fn set_rendering_dirty(&mut self, key: StrokeKey) {
@@ -120,48 +174,7 @@ impl StrokeStore {
                 viewport.extend_by(viewport.extents() * VIEWPORT_EXTENTS_MARGIN_FACTOR);
 
             match stroke.gen_images(viewport_extended, image_scale) {
-                Ok(GeneratedContentImages::Partial { images, viewport }) => {
-                    #[cfg(feature = "ui")]
-                    match Image::images_to_rendernodes(&images) {
-                        Ok(rendernodes) => {
-                            render_comp.rendernodes = rendernodes;
-                            render_comp.images = images;
-                            render_comp.state = RenderCompState::ForViewport(viewport);
-                        }
-                        Err(e) => {
-                            render_comp.state = RenderCompState::Dirty;
-                            error!(
-                                "Creating rendernodes from partial images failed while regenerating stroke rendering, Err: {e:?}"
-                            );
-                        }
-                    }
-                    #[cfg(not(feature = "ui"))]
-                    {
-                        render_comp.images = images;
-                        render_comp.state = RenderCompState::ForViewport(viewport);
-                    }
-                }
-                Ok(GeneratedContentImages::Full(images)) => {
-                    #[cfg(feature = "ui")]
-                    match Image::images_to_rendernodes(&images) {
-                        Ok(rendernodes) => {
-                            render_comp.rendernodes = rendernodes;
-                            render_comp.images = images;
-                            render_comp.state = RenderCompState::Complete;
-                        }
-                        Err(e) => {
-                            render_comp.state = RenderCompState::Dirty;
-                            error!(
-                                "Creating rendernodes from full images failed while regenerating stroke rendering, Err: {e:?}"
-                            );
-                        }
-                    }
-                    #[cfg(not(feature = "ui"))]
-                    {
-                        render_comp.images = images;
-                        render_comp.state = RenderCompState::Complete;
-                    }
-                }
+                Ok(images) => render_comp.replace_images(images),
                 Err(e) => {
                     render_comp.state = RenderCompState::Dirty;
                     error!("Generating images for stroke with key {key:?} failed, Err: {e:?}");
@@ -201,6 +214,8 @@ impl StrokeStore {
 
             // indicates that a task is now started rendering the stroke
             render_comp.state = RenderCompState::BusyRenderingInTask;
+            render_comp.generation += 1;
+            let generation = render_comp.generation;
 
             // Spawn a new thread for image rendering
             rayon::spawn(
@@ -210,6 +225,7 @@ impl StrokeStore {
                             key,
                             images,
                             image_scale,
+                            generation,
                         });
                     }
                     Err(e) => {
@@ -260,12 +276,7 @@ impl StrokeStore {
 
                 // skip and clear image buffer if stroke is not in viewport
                 if !viewport_extended.intersects(&stroke_bounds) {
-                    #[cfg(feature = "ui")]
-                    {
-                        render_comp.rendernodes = vec![];
-                    }
-                    render_comp.images = vec![];
-                    render_comp.state = RenderCompState::Dirty;
+                    render_comp.clear();
                     continue;
                 }
 
@@ -297,6 +308,8 @@ impl StrokeStore {
 
                 // indicates that a task has now started to render the stroke
                 render_comp.state = RenderCompState::BusyRenderingInTask;
+                render_comp.generation += 1;
+                let generation = render_comp.generation;
                 let stroke = stroke.clone();
 
                 // Spawn a new thread for image rendering
@@ -307,6 +320,7 @@ impl StrokeStore {
                                 key,
                                 images,
                                 image_scale,
+                                generation,
                             });
                         }
                         Err(e) => {
@@ -322,13 +336,8 @@ impl StrokeStore {
 
     /// Clear all rendering for all strokes.
     pub(crate) fn clear_rendering(&mut self) {
-        for (_key, render_comp) in self.render_components.iter_mut() {
-            #[cfg(feature = "ui")]
-            {
-                render_comp.rendernodes = vec![];
-            }
-            render_comp.images = vec![];
-            render_comp.state = RenderCompState::Dirty;
+        for render_comp in self.render_components.values_mut() {
+            render_comp.clear();
         }
     }
 
@@ -350,23 +359,7 @@ impl StrokeStore {
                 Stroke::BrushStroke(brushstroke) => {
                     match brushstroke.gen_image_for_last_segments(n_last_segments, image_scale) {
                         Ok(Some(image)) => {
-                            #[cfg(feature = "ui")]
-                            match Image::images_to_rendernodes([&image]) {
-                                Ok(mut rendernodes) => {
-                                    render_comp.rendernodes.append(&mut rendernodes);
-                                    render_comp.images.push(image);
-                                }
-                                Err(e) => {
-                                    render_comp.state = RenderCompState::Dirty;
-                                    error!(
-                                        "Failed to generated rendernodes while appending last segments rendering, Err: {e:?}"
-                                    );
-                                }
-                            }
-                            #[cfg(not(feature = "ui"))]
-                            {
-                                render_comp.images.push(image);
-                            }
+                            render_comp.append_images(vec![image]);
                         }
 
                         Ok(None) => {}
@@ -382,7 +375,9 @@ impl StrokeStore {
                 Stroke::ShapeStroke(_)
                 | Stroke::TextStroke(_)
                 | Stroke::VectorImage(_)
-                | Stroke::BitmapImage(_) => {
+                | Stroke::BitmapImage(_)
+                | Stroke::DiagramNode(_)
+                | Stroke::DiagramConnector(_) => {
                     self.regenerate_rendering_for_stroke_threaded(
                         tasks_tx,
                         key,
@@ -403,50 +398,7 @@ impl StrokeStore {
         images: GeneratedContentImages,
     ) {
         if let Some(render_comp) = self.render_components.get_mut(key) {
-            match images {
-                GeneratedContentImages::Partial { images, viewport } => {
-                    #[cfg(feature = "ui")]
-                    match Image::images_to_rendernodes(&images) {
-                        Ok(rendernodes) => {
-                            render_comp.rendernodes = rendernodes;
-                            render_comp.images = images;
-                            render_comp.state = RenderCompState::ForViewport(viewport);
-                        }
-                        Err(e) => {
-                            error!(
-                                "Generating rendernodes failed while replacing rendering with partial images, Err: {e:?}"
-                            );
-                            render_comp.state = RenderCompState::Dirty;
-                        }
-                    }
-                    #[cfg(not(feature = "ui"))]
-                    {
-                        render_comp.images = images;
-                        render_comp.state = RenderCompState::ForViewport(viewport);
-                    }
-                }
-                GeneratedContentImages::Full(images) => {
-                    #[cfg(feature = "ui")]
-                    match Image::images_to_rendernodes(&images) {
-                        Ok(rendernodes) => {
-                            render_comp.rendernodes = rendernodes;
-                            render_comp.images = images;
-                            render_comp.state = RenderCompState::Complete;
-                        }
-                        Err(e) => {
-                            error!(
-                                "Generating rendernodes failed while replacing rendering with full images, Err: {e:?}"
-                            );
-                            render_comp.state = RenderCompState::Dirty;
-                        }
-                    }
-                    #[cfg(not(feature = "ui"))]
-                    {
-                        render_comp.images = images;
-                        render_comp.state = RenderCompState::Complete;
-                    }
-                }
-            }
+            render_comp.replace_images(images);
         }
     }
 
@@ -460,63 +412,40 @@ impl StrokeStore {
     ) {
         if let Some(render_comp) = self.render_components.get_mut(key) {
             match images {
-                GeneratedContentImages::Partial {
-                    mut images,
-                    viewport: _,
-                }
-                | GeneratedContentImages::Full(mut images) => {
-                    #[cfg(feature = "ui")]
-                    match Image::images_to_rendernodes(&images) {
-                        Ok(mut rendernodes) => {
-                            render_comp.rendernodes.append(&mut rendernodes);
-                            render_comp.images.append(&mut images);
-                        }
-                        Err(e) => {
-                            error!(
-                                "Generating rendernodes failed while appending rendering full images, Err: {e:?}"
-                            );
-                            render_comp.state = RenderCompState::Dirty;
-                        }
-                    }
-                    #[cfg(not(feature = "ui"))]
-                    {
-                        render_comp.images.append(&mut images);
-                    }
-                }
+                GeneratedContentImages::Partial { images, .. }
+                | GeneratedContentImages::Full(images) => render_comp.append_images(images),
             }
         }
     }
 
-    /// Draw all strokes on the gtk snapshot.
-    #[cfg(feature = "ui")]
-    pub(crate) fn draw_stroke_key_to_gtk_snapshot(
+    pub(crate) fn push_stroke_key_to_frame(
         &self,
-        snapshot: &gtk4::Snapshot,
+        frame: &mut Frame,
         key: StrokeKey,
+        transform: Affine,
+        blend: Blend,
     ) {
-        use crate::ext::{GdkRGBAExt, GrapheneRectExt};
-        use gtk4::{gdk, graphene, prelude::*};
-        use rnote_compose::color;
-
         if let Some(stroke) = self.stroke_components.get(key)
             && let Some(render_comp) = self.render_components.get(key)
         {
             // if the stroke currently does not have a rendering and is will create one,
             // draw a placeholder filled rect
-            if render_comp.rendernodes.is_empty()
+            if render_comp.images.is_empty()
                 && matches!(
                     render_comp.state,
                     RenderCompState::Dirty | RenderCompState::BusyRenderingInTask
                 )
             {
-                snapshot.append_color(
-                    &gdk::RGBA::from_piet_color(color::GNOME_BRIGHTS[1].with_alpha(0.13)),
-                    &graphene::Rect::from_p2d_aabb(stroke.bounds()),
+                push_fill(
+                    frame,
+                    stroke.bounds(),
+                    transform,
+                    color::GNOME_BRIGHTS[1].with_alpha(0.13).into(),
                 );
             }
 
-            for rendernode in render_comp.rendernodes.iter() {
-                snapshot.append_node(rendernode);
+            for rendered in render_comp.images.iter() {
+                push_image(frame, &rendered.image, &rendered.texture, transform, blend);
             }
         }
     }
@@ -561,96 +490,87 @@ impl StrokeStore {
     }
 
     /// Draw bounds, positions, etc. for all strokes for visual debugging purposes.
-    #[cfg(feature = "ui")]
-    pub(crate) fn draw_debug_to_gtk_snapshot(
+    pub(crate) fn push_debug_to_frame(
         &self,
-        snapshot: &gtk4::Snapshot,
-        engine: &crate::Engine,
-        _surface_bounds: Aabb,
-    ) -> anyhow::Result<()> {
-        use crate::engine::visual_debug;
-        use gtk4::prelude::*;
-
-        let border_widths = 1.0 / engine.camera.total_zoom();
+        frame: &mut Frame,
+        border_widths: f64,
+        transform: Affine,
+    ) {
+        use crate::engine::visual_debug::{self, push_pos};
 
         for key in self.keys_sorted_chrono() {
             if let Some(stroke) = self.stroke_components.get(key)
                 && let Some(trash_comp) = self.trash_components.get(key)
             {
-                // Push opacity for strokes which are normally hidden
-                if trash_comp.trashed {
-                    snapshot.push_opacity(0.2);
-                }
+                // strokes which are normally hidden are faded
+                let opacity = if trash_comp.trashed { 0.2 } else { 1.0 };
+                let faded = |color: Color| Color {
+                    a: color.a * opacity,
+                    ..color
+                };
 
                 if let Some(render_comp) = self.render_components.get(key) {
                     match render_comp.state {
-                        RenderCompState::Dirty => {
-                            visual_debug::draw_fill_to_gtk_snapshot(
-                                snapshot,
-                                stroke.bounds(),
-                                visual_debug::COLOR_STROKE_RENDERING_DIRTY,
-                            );
-                        }
-                        RenderCompState::BusyRenderingInTask => {
-                            visual_debug::draw_fill_to_gtk_snapshot(
-                                snapshot,
-                                stroke.bounds(),
-                                visual_debug::COLOR_STROKE_RENDERING_BUSY,
-                            );
-                        }
+                        RenderCompState::Dirty => push_fill(
+                            frame,
+                            stroke.bounds(),
+                            transform,
+                            faded(visual_debug::COLOR_STROKE_RENDERING_DIRTY),
+                        ),
+                        RenderCompState::BusyRenderingInTask => push_fill(
+                            frame,
+                            stroke.bounds(),
+                            transform,
+                            faded(visual_debug::COLOR_STROKE_RENDERING_BUSY),
+                        ),
                         _ => {}
                     }
-                    render_comp.images.iter().for_each(|image| {
-                        visual_debug::draw_bounds_to_gtk_snapshot(
+                    for rendered in render_comp.images.iter() {
+                        push_border(
+                            frame,
                             // a little tightened not to overlap with other bounds
-                            image.rectangle.bounds().tightened(2.0 * border_widths),
-                            visual_debug::COLOR_IMAGE_BOUNDS,
-                            snapshot,
+                            rendered
+                                .image
+                                .rectangle
+                                .bounds()
+                                .tightened(2.0 * border_widths),
                             border_widths,
-                        )
-                    });
+                            transform,
+                            faded(visual_debug::COLOR_IMAGE_BOUNDS),
+                        );
+                    }
                 }
 
-                for &hitbox_elem in stroke.hitboxes().iter() {
-                    visual_debug::draw_bounds_to_gtk_snapshot(
+                for hitbox_elem in stroke.hitboxes() {
+                    push_border(
+                        frame,
                         hitbox_elem,
-                        visual_debug::COLOR_STROKE_HITBOX,
-                        snapshot,
                         border_widths,
+                        transform,
+                        faded(visual_debug::COLOR_STROKE_HITBOX),
                     );
                 }
 
-                visual_debug::draw_bounds_to_gtk_snapshot(
+                push_border(
+                    frame,
                     stroke.bounds(),
-                    visual_debug::COLOR_STROKE_BOUNDS,
-                    snapshot,
                     border_widths,
+                    transform,
+                    faded(visual_debug::COLOR_STROKE_BOUNDS),
                 );
 
-                match stroke.as_ref() {
-                    // Draw positions for brushstrokes
-                    Stroke::BrushStroke(brushstroke) => {
-                        for element in brushstroke.path.clone().into_elements().iter() {
-                            visual_debug::draw_pos_to_gtk_snapshot(
-                                snapshot,
-                                element.pos,
-                                visual_debug::COLOR_POS,
-                                border_widths * 4.0,
-                            )
-                        }
+                if let Stroke::BrushStroke(brushstroke) = stroke.as_ref() {
+                    for element in brushstroke.path.clone().into_elements().iter() {
+                        push_pos(
+                            frame,
+                            element.pos,
+                            faded(visual_debug::COLOR_POS),
+                            border_widths * 4.0,
+                            transform,
+                        );
                     }
-                    _ => {}
-                }
-
-                // Pop Blur and opacity for hidden strokes
-                if let Some(trash_comp) = self.trash_components.get(key)
-                    && trash_comp.trashed
-                {
-                    snapshot.pop();
                 }
             }
         }
-
-        Ok(())
     }
 }

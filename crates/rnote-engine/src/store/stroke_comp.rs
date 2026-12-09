@@ -1,5 +1,6 @@
 // Imports
 use super::StrokeKey;
+use super::change::{StrokeChange, TransformKind};
 use super::chrono_comp::StrokeLayer;
 use super::render_comp::RenderCompState;
 use crate::engine::{LayeredStroke, StrokeContent};
@@ -11,11 +12,9 @@ use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rnote_compose::Color;
 use rnote_compose::Transformable;
-use rnote_compose::penpath::Element;
+use rnote_compose::penpath::{Element, Segment};
 use rnote_compose::shapes::Shapeable;
 use std::sync::Arc;
-#[cfg(feature = "ui")]
-use tracing::error;
 
 /// Systems that are related to the stroke components.
 impl StrokeStore {
@@ -26,9 +25,38 @@ impl StrokeStore {
 
     /// Gets a mutable reference to a stroke.
     pub(crate) fn get_stroke_mut(&mut self, key: StrokeKey) -> Option<&mut Stroke> {
+        if self.stroke_components.contains_key(key) {
+            self.push_change(StrokeChange::Edited { key });
+        }
         Arc::make_mut(&mut self.stroke_components)
             .get_mut(key)
             .map(Arc::make_mut)
+    }
+
+    /// Appends segments to a brush stroke and emits an incremental change event.
+    pub(crate) fn append_brush_segments(&mut self, key: StrokeKey, segments: Vec<Segment>) -> bool {
+        if segments.is_empty() {
+            return false;
+        }
+        let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
+            .get_mut(key)
+            .map(Arc::make_mut)
+        else {
+            return false;
+        };
+        let Stroke::BrushStroke(brushstroke) = stroke else {
+            return false;
+        };
+        let from_index = brushstroke.path.segments.len();
+        brushstroke.extend_w_segments(segments.iter().copied());
+        let bounds = brushstroke.bounds();
+        self.key_tree.update_with_key(key, bounds);
+        self.push_change(StrokeChange::PointsAppended {
+            key,
+            from_index,
+            segments,
+        });
+        true
     }
 
     /// Gets the stroke by cloning the Arc that is wrapped around it.
@@ -139,6 +167,16 @@ impl StrokeStore {
         }
     }
 
+    pub(crate) fn update_geometry_for_stroke_keep_rendering(&mut self, key: StrokeKey) {
+        if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
+            .get_mut(key)
+            .map(Arc::make_mut)
+        {
+            stroke.update_geometry();
+            self.key_tree.update_with_key(key, stroke.bounds());
+        }
+    }
+
     /// Updates the strokes geometries.
     ///
     /// The strokes then need to update their rendering.
@@ -210,12 +248,15 @@ impl StrokeStore {
             return;
         };
         stroke.set_pos(pos);
+        self.push_change(StrokeChange::Edited { key });
     }
 
     /// Translate the strokes by the offset.
     ///
     /// The strokes then need to update their geometry and rendering.
     pub(crate) fn translate_strokes(&mut self, keys: &[StrokeKey], offset: Vector2) {
+        let mut moved_diagram_ids = Vec::new();
+        let mut moved_keys = Vec::with_capacity(keys.len());
         keys.iter().for_each(|&key| {
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
@@ -224,10 +265,30 @@ impl StrokeStore {
                 {
                     // translate the stroke geometry
                     stroke.translate(offset);
+                    moved_keys.push(key);
+                    match stroke {
+                        Stroke::DiagramNode(node) => moved_diagram_ids.push(node.id),
+                        // A dragged arrow stays attached to its shapes.
+                        Stroke::DiagramConnector(c) => moved_diagram_ids.extend(
+                            [c.start.attached_node_id(), c.end.attached_node_id()]
+                                .into_iter()
+                                .flatten(),
+                        ),
+                        _ => {}
+                    }
                     self.key_tree.update_with_key(key, stroke.bounds());
                 }
             }
         });
+        if !moved_keys.is_empty() && offset != Vector2::ZERO {
+            self.push_change(StrokeChange::Transformed {
+                keys: moved_keys,
+                kind: TransformKind::Translate(offset),
+            });
+        }
+        if !moved_diagram_ids.is_empty() {
+            crate::diagram::ops::reroute_connectors_for_nodes(self, &moved_diagram_ids);
+        }
     }
 
     /// Translate the stroke rendering images.
@@ -236,18 +297,8 @@ impl StrokeStore {
     pub(crate) fn translate_strokes_images(&mut self, keys: &[StrokeKey], offset: Vector2) {
         keys.iter().for_each(|&key| {
             if let Some(render_comp) = self.render_components.get_mut(key) {
-                for image in render_comp.images.iter_mut() {
-                    image.translate(offset);
-                }
-
-                #[cfg(feature = "ui")]
-                match crate::Image::images_to_rendernodes(&render_comp.images) {
-                    Ok(rendernodes) => {
-                        render_comp.rendernodes = rendernodes;
-                    }
-                    Err(e) => error!(
-                        "Generating rendernodes from images failed while translating stroke images , Err: {e:?}"
-                    ),
+                for rendered in render_comp.images.iter_mut() {
+                    rendered.image.translate(offset);
                 }
             }
         });
@@ -257,6 +308,8 @@ impl StrokeStore {
     ///
     /// Strokes then need to update their rendering.
     pub(crate) fn rotate_strokes(&mut self, keys: &[StrokeKey], angle: f64, center: Vector2) {
+        let mut moved_diagram_ids = Vec::new();
+        let mut rotated_keys = Vec::with_capacity(keys.len());
         keys.iter().for_each(|&key| {
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
@@ -265,10 +318,23 @@ impl StrokeStore {
                 {
                     // rotate the stroke geometry
                     stroke.rotate(angle, center);
+                    rotated_keys.push(key);
+                    if let Stroke::DiagramNode(node) = stroke {
+                        moved_diagram_ids.push(node.id);
+                    }
                     self.key_tree.update_with_key(key, stroke.bounds());
                 }
             }
         });
+        if !rotated_keys.is_empty() && angle != 0.0 {
+            self.push_change(StrokeChange::Transformed {
+                keys: rotated_keys,
+                kind: TransformKind::Rotate { angle, center },
+            });
+        }
+        if !moved_diagram_ids.is_empty() {
+            crate::diagram::ops::reroute_connectors_for_nodes(self, &moved_diagram_ids);
+        }
     }
 
     /// Change the stroke and text color for the given keys.
@@ -282,6 +348,7 @@ impl StrokeStore {
         }
 
         keys.iter().for_each(|&key| {
+            let mut changed = false;
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
                 .map(Arc::make_mut)
@@ -291,18 +358,40 @@ impl StrokeStore {
                         Stroke::BrushStroke(brush_stroke) => {
                             brush_stroke.style.set_stroke_color(color);
                             self.set_rendering_dirty(key);
+                            changed = true;
                         }
                         Stroke::ShapeStroke(shape_stroke) => {
                             shape_stroke.style.set_stroke_color(color);
                             self.set_rendering_dirty(key);
+                            changed = true;
                         }
                         Stroke::TextStroke(text_stroke) => {
                             text_stroke.text_style.color = color;
                             self.set_rendering_dirty(key);
+                            changed = true;
+                        }
+                        Stroke::VectorImage(image) => {
+                            if image.recolor_formula(|_| color) {
+                                self.set_rendering_dirty(key);
+                                changed = true;
+                            }
+                        }
+                        Stroke::DiagramNode(node) => {
+                            node.style.stroke_color = color;
+                            self.set_rendering_dirty(key);
+                            changed = true;
+                        }
+                        Stroke::DiagramConnector(connector) => {
+                            connector.stroke_color = color;
+                            self.set_rendering_dirty(key);
+                            changed = true;
                         }
                         _ => {}
                     }
                 }
+            }
+            if changed {
+                self.push_change(StrokeChange::Edited { key });
             }
         });
 
@@ -323,6 +412,7 @@ impl StrokeStore {
         }
 
         keys.iter().for_each(|&key| {
+            let mut changed = false;
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
                 .map(Arc::make_mut)
@@ -331,7 +421,11 @@ impl StrokeStore {
 
                 if stroke_modified {
                     self.set_rendering_dirty(key);
+                    changed = true;
                 }
+            }
+            if changed {
+                self.push_change(StrokeChange::Edited { key });
             }
         });
 
@@ -352,6 +446,7 @@ impl StrokeStore {
         }
 
         keys.iter().for_each(|&key| {
+            let mut changed = false;
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
                 .map(Arc::make_mut)
@@ -361,14 +456,19 @@ impl StrokeStore {
                         Stroke::BrushStroke(brush_stroke) => {
                             brush_stroke.style.set_fill_color(color);
                             self.set_rendering_dirty(key);
+                            changed = true;
                         }
                         Stroke::ShapeStroke(shape_stroke) => {
                             shape_stroke.style.set_fill_color(color);
                             self.set_rendering_dirty(key);
+                            changed = true;
                         }
                         _ => {}
                     }
                 }
+            }
+            if changed {
+                self.push_change(StrokeChange::Edited { key });
             }
         });
 
@@ -391,18 +491,8 @@ impl StrokeStore {
             if let Some(render_comp) = self.render_components.get_mut(key) {
                 render_comp.state = RenderCompState::Dirty;
 
-                for image in render_comp.images.iter_mut() {
-                    image.rotate(angle, center);
-                }
-
-                #[cfg(feature = "ui")]
-                match crate::Image::images_to_rendernodes(&render_comp.images) {
-                    Ok(rendernodes) => {
-                        render_comp.rendernodes = rendernodes;
-                    }
-                    Err(e) => error!(
-                        "Generating rendernodes from images failed while rotating stroke images , Err: {e:?}"
-                    ),
+                for rendered in render_comp.images.iter_mut() {
+                    rendered.image.rotate(angle, center);
                 }
             }
         });
@@ -412,18 +502,33 @@ impl StrokeStore {
     ///
     /// The strokes then need to update their rendering.
     pub(crate) fn scale_strokes(&mut self, keys: &[StrokeKey], scale: Vector2) {
+        let mut moved_diagram_ids = Vec::new();
+        let mut scaled_keys = Vec::with_capacity(keys.len());
         keys.iter().for_each(|&key| {
             if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
                 .get_mut(key)
                 .map(Arc::make_mut)
             {
                 {
-                    // rotate the stroke geometry
+                    // scale the stroke geometry
                     stroke.scale(scale);
+                    scaled_keys.push(key);
+                    if let Stroke::DiagramNode(node) = stroke {
+                        moved_diagram_ids.push(node.id);
+                    }
                     self.key_tree.update_with_key(key, stroke.bounds());
                 }
             }
         });
+        if !scaled_keys.is_empty() && scale != Vector2::ONE {
+            self.push_change(StrokeChange::Transformed {
+                keys: scaled_keys,
+                kind: TransformKind::Scale(scale),
+            });
+        }
+        if !moved_diagram_ids.is_empty() {
+            crate::diagram::ops::reroute_connectors_for_nodes(self, &moved_diagram_ids);
+        }
     }
 
     /// Scale the stroke rendering images.
@@ -434,18 +539,8 @@ impl StrokeStore {
             if let Some(render_comp) = self.render_components.get_mut(key) {
                 render_comp.state = RenderCompState::Dirty;
 
-                for image in render_comp.images.iter_mut() {
-                    image.scale(scale);
-                }
-
-                #[cfg(feature = "ui")]
-                match crate::Image::images_to_rendernodes(&render_comp.images) {
-                    Ok(rendernodes) => {
-                        render_comp.rendernodes = rendernodes;
-                    }
-                    Err(e) => error!(
-                        "Generating rendernodes from images failed while scaling stroke images, Err: {e:?}"
-                    ),
+                for rendered in render_comp.images.iter_mut() {
+                    rendered.image.scale(scale);
                 }
             }
         });
@@ -460,9 +555,32 @@ impl StrokeStore {
         scale: Vector2,
         pivot: Vector2,
     ) {
-        self.translate_strokes(keys, -pivot);
-        self.scale_strokes(keys, scale);
-        self.translate_strokes(keys, pivot);
+        let mut moved_diagram_ids = Vec::new();
+        let mut scaled_keys = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if let Some(stroke) = Arc::make_mut(&mut self.stroke_components)
+                .get_mut(key)
+                .map(Arc::make_mut)
+            {
+                stroke.translate(-pivot);
+                stroke.scale(scale);
+                stroke.translate(pivot);
+                scaled_keys.push(key);
+                if let Stroke::DiagramNode(node) = stroke {
+                    moved_diagram_ids.push(node.id);
+                }
+                self.key_tree.update_with_key(key, stroke.bounds());
+            }
+        }
+        if !scaled_keys.is_empty() && scale != Vector2::ONE {
+            self.push_change(StrokeChange::Transformed {
+                keys: scaled_keys,
+                kind: TransformKind::Scale(scale),
+            });
+        }
+        if !moved_diagram_ids.is_empty() {
+            crate::diagram::ops::reroute_connectors_for_nodes(self, &moved_diagram_ids);
+        }
     }
 
     /// Scale the stroke rendering images with a pivot.
@@ -699,6 +817,31 @@ impl StrokeStore {
                 .map(|s| s.bounds().intersects(&bounds))
                 .unwrap_or(false)
         })
+    }
+
+    /// The selection, plus the connectors linking two selected diagram nodes.
+    pub(crate) fn selection_keys_w_connectors(&self) -> Vec<StrokeKey> {
+        let selected = self.selection_keys_as_rendered();
+        let nodes: std::collections::HashSet<_> = selected
+            .iter()
+            .filter_map(|&key| match self.get_stroke_ref(key) {
+                Some(Stroke::DiagramNode(node)) => Some(node.id),
+                _ => None,
+            })
+            .collect();
+        if nodes.is_empty() {
+            return selected;
+        }
+        let is_linked = |id: Option<_>| id.is_some_and(|id| nodes.contains(&id));
+        self.stroke_keys_as_rendered()
+            .into_iter()
+            .filter(|&key| {
+                selected.contains(&key)
+                    || matches!(self.get_stroke_ref(key), Some(Stroke::DiagramConnector(c))
+                        if is_linked(c.start.attached_node_id())
+                            && is_linked(c.end.attached_node_id()))
+            })
+            .collect()
     }
 
     pub(crate) fn fetch_stroke_content(&self, keys: &[StrokeKey]) -> StrokeContent {

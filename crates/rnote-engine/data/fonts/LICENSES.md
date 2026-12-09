@@ -18,6 +18,12 @@ Description: "TT2020 is an advanced, open source, hyperrealistic, multilingual t
 Source: [https://github.com/ctrlcctrlv/TT2020](https://github.com/ctrlcctrlv/TT2020)
 License: [OFL-1.1](https://spdx.org/licenses/OFL-1.1.html)  
 
+**XCharter-Math**
+Creator: Daniel Flipo
+Description: "An OpenType math font to be used with the XCharter text fonts."
+Source: [https://ctan.org/pkg/xcharter-math](https://ctan.org/pkg/xcharter-math)
+License: [OFL-1.1](https://spdx.org/licenses/OFL-1.1.html)  
+
 **Virgil**  
 Creator: [Excalidraw](https://github.com/excalidraw)  
 Description: "The font that powers Excalidraw."

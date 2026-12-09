@@ -6,9 +6,7 @@ use crate::engine::{EngineView, EngineViewMut};
 use crate::{DrawableOnDoc, WidgetFlags};
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use piet::RenderContext;
-use rnote_compose::color;
 use rnote_compose::eventresult::{EventPropagation, EventResult};
-use rnote_compose::ext::AabbExt;
 use rnote_compose::penevent::{PenEvent, PenProgress};
 use rnote_compose::penpath::Element;
 use std::time::Instant;
@@ -168,50 +166,56 @@ impl DrawableOnDoc for Eraser {
                     .config
                     .pens_config
                     .eraser_config
-                    .eraser_bounds(*current_element),
+                    .eraser_bounds(*current_element)
+                    .loosened(2.0 / engine_view.camera.total_zoom()),
             ),
         }
     }
 
     fn draw_on_doc(
         &self,
-        cx: &mut piet_cairo::CairoRenderContext,
+        cx: &mut rnote_render::RenderCx,
         engine_view: &EngineView,
     ) -> anyhow::Result<()> {
         cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        const OUTLINE_COLOR: piet::Color = color::GNOME_REDS[2].with_a8(240);
-        const FILL_COLOR: piet::Color = color::GNOME_REDS[0].with_a8(160);
-        const PROXIMITY_FILL_COLOR: piet::Color = color::GNOME_REDS[0].with_a8(51);
-        let outline_width = 2.0 / engine_view.camera.total_zoom();
+        let bg = engine_view.document.config.background.color;
+        let dark_bg = (0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b) < 0.5;
+        let outline_color = if dark_bg {
+            piet::Color::rgba8(245, 245, 248, 215)
+        } else {
+            piet::Color::rgba8(35, 38, 44, 200)
+        };
+        let fill_color = match (dark_bg, matches!(self.state, EraserState::Down(_))) {
+            (true, true) => piet::Color::rgba8(255, 255, 255, 36),
+            (true, false) => piet::Color::rgba8(255, 255, 255, 16),
+            (false, true) => piet::Color::rgba8(20, 22, 26, 28),
+            (false, false) => piet::Color::rgba8(20, 22, 26, 12),
+        };
+        let zoom = engine_view.camera.total_zoom();
+        let outline_width = 1.5 / zoom;
 
         match &self.state {
             EraserState::Up => {}
-            EraserState::Proximity(current_element) => {
+            EraserState::Proximity(current_element) | EraserState::Down(current_element) => {
                 let bounds = engine_view
                     .config
                     .pens_config
                     .eraser_config
                     .eraser_bounds(*current_element);
+                let center = kurbo::Point::new(bounds.center()[0], bounds.center()[1]);
+                let radius = bounds.extents()[0].min(bounds.extents()[1]) * 0.5;
+                let active = matches!(self.state, EraserState::Down(_));
 
-                let fill_rect = bounds.to_kurbo_rect();
-                let outline_rect = bounds.tightened(outline_width * 0.5).to_kurbo_rect();
-
-                cx.fill(fill_rect, &PROXIMITY_FILL_COLOR);
-                cx.stroke(outline_rect, &OUTLINE_COLOR, outline_width);
-            }
-            EraserState::Down(current_element) => {
-                let bounds = engine_view
-                    .config
-                    .pens_config
-                    .eraser_config
-                    .eraser_bounds(*current_element);
-
-                let fill_rect = bounds.to_kurbo_rect();
-                let outline_rect = bounds.tightened(outline_width * 0.5).to_kurbo_rect();
-
-                cx.fill(fill_rect, &FILL_COLOR);
-                cx.stroke(outline_rect, &OUTLINE_COLOR, outline_width);
+                cx.fill(kurbo::Circle::new(center, radius), &fill_color);
+                let ring = kurbo::Circle::new(center, (radius - outline_width * 0.5).max(0.5));
+                if active {
+                    cx.stroke(ring, &outline_color, outline_width);
+                } else {
+                    let mut style = piet::StrokeStyle::new();
+                    style.set_dash_pattern([4.0 / zoom, 3.0 / zoom]);
+                    cx.stroke_styled(ring, &outline_color, outline_width, &style);
+                }
             }
         }
 
