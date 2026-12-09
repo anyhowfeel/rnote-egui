@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 - 2026-12-09
 
 ### Added
 - Diagram tool: shapes, connectors, in-place text, arrow labels, database cardinality heads.
