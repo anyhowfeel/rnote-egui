@@ -65,6 +65,54 @@ impl PensSidebar {
     }
 }
 
+fn pattern_slider(ui: &mut Ui, title: &str, value: &mut f64) -> bool {
+    const VALUE_WIDTH: f32 = 64.;
+    ui.horizontal(|ui| {
+        let label = ui
+            .allocate_ui(egui::vec2(92., 28.), |ui| {
+                ui.set_min_width(92.);
+                ui.label(title)
+            })
+            .inner;
+        let range = 0.25..=4.;
+        let width = ui.available_width() - VALUE_WIDTH - ui.spacing().item_spacing.x;
+        let slider = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = width;
+                ui.spacing_mut().slider_rail_height = 5.;
+                let visuals = ui.visuals_mut();
+                visuals.selection.bg_fill = visuals.hyperlink_color;
+                let widgets = &mut visuals.widgets;
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                ] {
+                    state.fg_stroke.width = 2.5;
+                }
+                ui.add(
+                    egui::Slider::new(value, range.clone())
+                        .handle_shape(egui::style::HandleShape::Circle)
+                        .show_value(false),
+                )
+                .labelled_by(label.id)
+            })
+            .inner;
+        let number = ui
+            .add_sized(
+                [VALUE_WIDTH, 28.],
+                egui::DragValue::new(value)
+                    .range(range)
+                    .speed(0.01)
+                    .fixed_decimals(2)
+                    .suffix("×"),
+            )
+            .labelled_by(label.id);
+        slider.changed() || number.changed()
+    })
+    .inner
+}
+
 fn stroke_menu(
     ui: &mut Ui,
     options: &mut rnote_compose::style::smooth::SmoothOptions,
@@ -99,13 +147,29 @@ fn stroke_menu(
         }
     }
     let response = response.on_hover_text(tr("Stroke"));
+    const WIDTH: f32 = 312.;
     egui::Popup::from_toggle_button_response(&response)
         .align(egui::RectAlign::RIGHT_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(276.)
+        .width(WIDTH)
         .show(|ui| {
-            ui.set_width(276.);
-            ui.strong(tr("Stroke"));
+            ui.set_width(WIDTH);
+            ui.spacing_mut().item_spacing = vec2(8., 10.);
+            ui.horizontal(|ui| {
+                ui.strong(tr("Stroke"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if options.line_style != LineStyle::Solid
+                        && ui.button(tr("Reset pattern")).clicked()
+                    {
+                        options.dash_length = 1.;
+                        options.dash_gap = 1.;
+                        if !options.line_style.is_dotted() {
+                            options.line_style = LineStyle::DashedEquidistant;
+                        }
+                        options.update_piet_stroke_style();
+                    }
+                });
+            });
             let dash = match options.line_style {
                 LineStyle::DashedNarrow | LineStyle::DashedWide => options.line_style,
                 _ => LineStyle::DashedEquidistant,
@@ -118,7 +182,7 @@ fn stroke_menu(
                 ]) {
                     let button = egui::Button::new(tr(label)).selected(options.line_style == style);
                     if col
-                        .add_sized([col.available_width(), 30.], button)
+                        .add_sized([col.available_width(), 34.], button)
                         .clicked()
                     {
                         options.update_line_style(style);
@@ -132,36 +196,15 @@ fn stroke_menu(
             if patterned {
                 let mut changed = false;
                 if !options.line_style.is_dotted() {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut options.dash_length, 0.25..=4.)
-                                .text(tr("Dash length"))
-                                .suffix("×"),
-                        )
-                        .changed();
+                    changed |= pattern_slider(ui, &tr("Dash length"), &mut options.dash_length);
                 }
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut options.dash_gap, 0.25..=4.)
-                            .text(tr("Spacing"))
-                            .suffix("×"),
-                    )
-                    .changed();
-                if ui.small_button(tr("Reset pattern")).clicked() {
-                    options.dash_length = 1.;
-                    options.dash_gap = 1.;
-                    if !options.line_style.is_dotted() {
-                        options.line_style = LineStyle::DashedEquidistant;
-                    }
-                    changed = true;
-                }
+                changed |= pattern_slider(ui, &tr("Spacing"), &mut options.dash_gap);
                 if changed {
                     options.update_piet_stroke_style();
                 }
             }
-            ui.add_space(4.);
             let (preview, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 34.), egui::Sense::hover());
+                ui.allocate_exact_size(vec2(ui.available_width(), 40.), egui::Sense::hover());
             ui.painter()
                 .rect_filled(preview, 6., ui.visuals().extreme_bg_color);
             let mut sample = options.clone();
@@ -173,7 +216,7 @@ fn stroke_menu(
             let y = preview.center().y;
             let color = ui.visuals().text_color();
             while x < stop {
-                let end = (x + pattern.first().copied().unwrap_or(300.) as f32).min(stop);
+                let end = (x + pattern.first().copied().unwrap_or(f64::INFINITY) as f32).min(stop);
                 if sample.line_cap == LineCap::Rounded {
                     ui.painter().line_segment(
                         [egui::pos2(x, y), egui::pos2(end, y)],
@@ -191,13 +234,20 @@ fn stroke_menu(
                 }
                 x = end + pattern.get(1).copied().unwrap_or(300.) as f32;
             }
-            if brush {
-                form::combo_row(ui, &tr("Pressure Curve"), "", &mut options.pressure_curve);
-            } else if !options.line_style.is_dotted() {
-                let mut cap = options.line_cap;
-                if form::combo_row(ui, &tr("Line Cap"), "", &mut cap).changed() {
-                    options.update_line_cap(cap);
-                }
+            if brush || !options.line_style.is_dotted() {
+                ui.horizontal(|ui| {
+                    ui.label(tr(if brush { "Pressure Curve" } else { "Line Cap" }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if brush {
+                            choice::combo(ui, "pressure", &mut options.pressure_curve);
+                        } else {
+                            let mut cap = options.line_cap;
+                            if choice::combo(ui, "cap", &mut cap).changed() {
+                                options.update_line_cap(cap);
+                            }
+                        }
+                    });
+                });
             }
         });
 }
@@ -230,10 +280,12 @@ mod tests {
                 }
             }
             let mut button = egui::Pos2::ZERO;
-            let output = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 button = ui.next_widget_position() + egui::vec2(16., 16.);
                 stroke_menu(ui, &mut options, true);
             });
+            // This headless test inspects labels without uploading textures.
+            output.textures_delta.clear();
             let labels = output
                 .shapes
                 .iter()

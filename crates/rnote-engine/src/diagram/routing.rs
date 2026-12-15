@@ -270,8 +270,14 @@ fn route_orthogonal(
         }
     }
 
-    let dist = (p_end - p0).length();
-    let stub = DEFAULT_STUB_LEN.min((dist * 0.35).max(8.0));
+    let delta = p_end - p0;
+    let mut stub = DEFAULT_STUB_LEN.min((delta.length() * 0.35).max(8.0));
+    // Facing ports share the available gap. Overlapping stubs force a
+    // backwards step halfway along an otherwise straight connecting leg.
+    let gap = delta.dot(d0);
+    if d0 == -d1 && gap > 0.0 {
+        stub = stub.min(gap * 0.5);
+    }
     let s1 = p0 + d0 * stub;
     let e1 = p_end + d1 * stub;
     let shapes: Vec<Aabb> = [start_bounds, end_bounds].into_iter().flatten().collect();

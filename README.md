@@ -8,20 +8,22 @@
 
 ### A sketchbook for notes, diagrams and PDF markup
 
-An independent egui-based fork of [Rnote](https://github.com/flxzt/rnote), with tools for drawing, annotating and sharing ideas.
+Write by hand, add typeset equations and sketch diagrams on the same canvas.
 
 <a href="https://github.com/anyhowfeel/rnote-egui/releases"><strong>Download for Windows or Arch Linux</strong></a>
 
 <br><br>
 
-<img src="./misc/assets/rnote-showcase.svg" alt="Illustration of Rnote's pen toolbar, a marked-up PDF page and a connected diagram" width="100%">
+<a href="./misc/assets/rnote-features.svg"><img src="./misc/assets/rnote-features.svg" width="100%" alt="Rnote examples showing handwriting to LaTeX and text, hold-to-snap shapes, diagrams, dashed strokes, live cursors and PDF markup"></a>
 
-<sub>Illustration of the app's PDF, pen and diagram workflows.</sub>
+<sub>Illustrative examples. Handwriting recognition requires a <a href="#handwriting-recognition">separate recognizer</a>.</sub>
 </div>
 
 > This is an unofficial fork maintained separately from the original Rnote project. It is not affiliated with or endorsed by the upstream authors. Visit [the original Rnote website](https://rnote.flxzt.net/) for the upstream project.
 
 ## What this fork adds
+
+This fork uses an egui interface built on eframe and wgpu.
 
 - **PDF editor** — annotate vector PDF pages, then add, duplicate or remove pages.
 - **Configurable pens** — solid, dashed and dotted strokes, textured drawing and a highlighter with optional non-stacking opacity.
@@ -34,7 +36,7 @@ The app also includes Rnote's vector drawing, pressure-sensitive stylus, infinit
 
 ### Handwriting recognition
 
-Text and formula recognition are optional. Enabling either feature starts downloading its model. Recognition currently needs a separate executable configured in Settings. That program performs inference and reports which devices it supports. Rnote does not yet include a built-in runner, so automatic GPU, NPU and CPU selection is not ready to use out of the box. See [model credits and licences](THIRD_PARTY_NOTICES.md).
+Formula recognition uses [InkTeX v2 by Wosca](https://github.com/Wosca/inktex/releases/tag/v0.2.0-models). Text and formula recognition are optional. Enabling either feature starts downloading its model. Recognition currently needs a separate executable configured in Settings. That program performs inference and reports which devices it supports. Rnote does not yet include a built-in runner, so automatic GPU, NPU and CPU selection is not ready to use out of the box. See [model credits and licences](THIRD_PARTY_NOTICES.md).
 
 ## Download
 

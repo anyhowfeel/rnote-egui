@@ -131,6 +131,29 @@ fn diagram_nearest_port_and_auto_best_ports() {
 }
 
 #[test]
+fn microservice_gateway_branches_have_one_straight_vertical_leg() {
+    let gateway = DiagramNode::new(
+        DiagramShapeKind::Hexagon,
+        Vector2::new(-70.0, 0.0),
+        DiagramShapeKind::Hexagon.default_size(),
+    );
+    for y in [-90.0, 90.0] {
+        let service = DiagramNode::new(
+            DiagramShapeKind::RoundedRect,
+            Vector2::new(130.0, y),
+            DiagramShapeKind::RoundedRect.default_size(),
+        );
+        let connector =
+            DiagramConnector::between_node_ports(&gateway, PortId::Right, &service, PortId::Left);
+        let points = &connector.cached_points;
+        assert_eq!(points.len(), 4, "{points:?}");
+        let mid_x = (points[0].x + points[3].x) * 0.5;
+        assert_eq!(points[1], Vector2::new(mid_x, points[0].y));
+        assert_eq!(points[2], Vector2::new(mid_x, points[3].y));
+    }
+}
+
+#[test]
 fn diagram_routing_orthogonal_straight_and_curved() {
     let src = DiagramNode::new(
         DiagramShapeKind::Rectangle,
