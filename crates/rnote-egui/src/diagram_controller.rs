@@ -386,34 +386,49 @@ impl DiagramController {
         }
 
         // While typing, show the cursor over the rendered label and let clicks place it.
-        if let Some(edit) = &mut self.overlay.inline_edit
+        if let Some(edit) = self.overlay.inline_edit.clone()
             && let Some(key) = self.editing
         {
-            if primary_down
-                && let Some(pos) = pointer_pos.filter(|p| edit.screen_rect.contains(*p))
-                && let Some(index) = engine.diagram_label_hit(key, edit.slot, screen_to_doc(pos))
-            {
-                let anchor = if primary_pressed {
-                    index
-                } else {
-                    edit.cursor[1]
-                };
-                edit.set_cursor = Some([index, anchor]);
-            }
-            if let Some(label) = engine.diagram_label_caret(key, edit.slot, edit.cursor) {
-                let accent = Color32::from_rgb(0x0D, 0x99, 0xFF);
-                let painter = ui.painter().with_clip_rect(canvas);
-                for r in label.selection {
-                    let rect = Rect::from_two_pos(
-                        doc_to_screen(Vector2::new(r.x0, r.y0)),
-                        doc_to_screen(Vector2::new(r.x1, r.y1)),
-                    );
-                    painter.rect_filled(rect, 0, accent.gamma_multiply(0.3));
+            let clicked_outside_edit = primary_pressed
+                && !pointer_blocked_by_popup
+                && pointer_pos.is_some_and(|pos| !edit.screen_rect.expand(8.0).contains(pos));
+            if clicked_outside_edit {
+                engine.diagram_set_label(edit.target_id, edit.is_connector, edit.slot, edit.text);
+                self.overlay.inline_edit = None;
+                self.editing = None;
+                self.unrecorded = true;
+                flags.store_modified = true;
+                flags.redraw = true;
+            } else {
+                if primary_down
+                    && let Some(pos) = pointer_pos.filter(|p| edit.screen_rect.contains(*p))
+                    && let Some(index) =
+                        engine.diagram_label_hit(key, edit.slot, screen_to_doc(pos))
+                {
+                    let anchor = if primary_pressed {
+                        index
+                    } else {
+                        edit.cursor[1]
+                    };
+                    if let Some(active_edit) = &mut self.overlay.inline_edit {
+                        active_edit.set_cursor = Some([index, anchor]);
+                    }
                 }
-                let [top, bottom] = label.caret.map(doc_to_screen);
-                painter.line_segment([top, bottom], egui::Stroke::new(1.5, accent));
+                if let Some(label) = engine.diagram_label_caret(key, edit.slot, edit.cursor) {
+                    let accent = Color32::from_rgb(0x0D, 0x99, 0xFF);
+                    let painter = ui.painter().with_clip_rect(canvas);
+                    for r in label.selection {
+                        let rect = Rect::from_two_pos(
+                            doc_to_screen(Vector2::new(r.x0, r.y0)),
+                            doc_to_screen(Vector2::new(r.x1, r.y1)),
+                        );
+                        painter.rect_filled(rect, 0, accent.gamma_multiply(0.3));
+                    }
+                    let [top, bottom] = label.caret.map(doc_to_screen);
+                    painter.line_segment([top, bottom], egui::Stroke::new(1.5, accent));
+                }
+                return flags;
             }
-            return flags;
         }
 
         // Keyboard shortcuts (when egui text fields don't own keyboard focus).
@@ -1820,6 +1835,73 @@ mod tests {
             engine.diagram_nodes_snapshot().0.is_empty(),
             "{key:?} is left"
         );
+    }
+
+    #[test]
+    fn marquee_drag_closes_inline_edit_and_selects_shapes() {
+        let ctx = egui::Context::default();
+        let mut engine = Engine::default();
+        let _ = engine.camera_set_size(Vector2::new(900.0, 600.0));
+        let key = engine.diagram_insert_node(DiagramNode::default());
+        let (_, target_id, bounds, _, label) = engine
+            .diagram_nodes_snapshot()
+            .0
+            .into_iter()
+            .find(|row| row.0 == key)
+            .unwrap();
+        let center = engine.camera.transform().transform_point2(bounds.center());
+        let start = Pos2::new((center.x - 250.0) as f32, (center.y - 180.0) as f32);
+        let end = Pos2::new((center.x + 250.0) as f32, (center.y + 180.0) as f32);
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut controller = DiagramController::default();
+        controller.set_mode_active(true);
+        controller.editing = Some(key);
+        controller.overlay.inline_edit = Some(InlineTextEditState {
+            target_id,
+            is_connector: false,
+            slot: LabelPlacement::Middle,
+            fresh: false,
+            screen_rect: Rect::from_min_size(Pos2::new(20.0, 20.0), egui::vec2(120.0, 40.0)),
+            text: label,
+            cursor: [0, 0],
+            set_cursor: None,
+        });
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(canvas),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                controller.handle_canvas_pointer(ui, canvas, &mut engine);
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        frame(vec![
+            egui::Event::PointerMoved(end),
+            egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+
+        assert!(controller.overlay.inline_edit.is_none());
+        assert!(engine.diagram_selected_node_keys().contains(&key));
     }
 
     #[test]

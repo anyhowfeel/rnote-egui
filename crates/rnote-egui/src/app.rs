@@ -29,6 +29,7 @@ use crate::widgets::{icons, penpicker};
 use anyhow::Context as _;
 use eframe::egui::{self, Align2, Color32, Rect, vec2};
 use parry2d_f64::math::Vector2;
+use rnote_engine::document::Layout;
 use rnote_engine::engine::EngineConfigShared;
 use rnote_engine::engine::ink::Ink;
 use rnote_engine::strokes::textstroke::{FontStyle, TextAttribute};
@@ -174,6 +175,7 @@ pub struct RnoteApp {
     return_to_pen: Option<(PenStyle, bool)>,
     screenshot: Option<Screenshot>,
     collab: CollabController,
+    workspace: crate::workspace::Workspace,
     diagram: DiagramController,
     pending_diagram_actions: Vec<crate::panels::diagram::DiagramUiAction>,
 }
@@ -214,7 +216,7 @@ impl RnoteApp {
             engine_config,
             settings,
             workspaces,
-            pens_sidebar: PensSidebar::default(),
+            pens_sidebar: load(cc.storage, "pen-width-presets").unwrap_or_default(),
             recognition: Recognition::default(),
             enrollment: Enrollment::new(load(cc.storage, HANDWRITING_KEY).unwrap_or_default()),
             color_picker,
@@ -233,6 +235,7 @@ impl RnoteApp {
             last_drawing_pen: None,
             return_to_pen: None,
             screenshot: Screenshot::from_env(),
+            workspace: Default::default(),
             collab: {
                 let mut collab = CollabController::default();
                 if let Some((name, color)) =
@@ -445,13 +448,18 @@ impl RnoteApp {
             Action::ZoomRealSize => {
                 self.zoom(|engine| REFERENCE_DPI / engine.document.config.format.dpi());
             }
+            Action::SharedWorkspace => self.workspace.open = true,
+            Action::InsertPage => self.apply(|e| e.insert_fixed_page(false)),
+            Action::DuplicatePage => self.apply(|e| e.insert_fixed_page(true)),
             Action::AddPage => self.apply(Engine::doc_add_page_fixed_size),
             Action::RemovePage => self.apply(Engine::doc_remove_page_fixed_size),
             Action::ResizeToFitContent => self.apply(Engine::doc_resize_to_fit_content),
             Action::Undo => self.apply(|engine| engine.undo(now)),
             Action::Redo => self.apply(|engine| engine.redo(now)),
             Action::SelectPenStyle(style) => {
-                self.diagram.set_mode_active(false);
+                if style != PenStyle::Selector {
+                    self.diagram.set_mode_active(false);
+                }
                 self.apply(|engine| {
                     if engine.current_pen_style_w_override() == style {
                         return WidgetFlags::default();
@@ -473,6 +481,7 @@ impl RnoteApp {
             Action::SelectionRecognizeFormula => self.recognize(ctx, Source::Math),
             Action::SelectionRecognizeText => self.recognize(ctx, Source::Writing),
             Action::SelectionEditFormula => self.edit_formula(),
+            Action::TextInsertFormula => self.recognition.create(self.active().id()),
             Action::TeachHandwriting => self.teach_handwriting(ctx),
             Action::ExportHandwriting => self.export_json(
                 "handwriting.json",
@@ -480,6 +489,7 @@ impl RnoteApp {
             ),
             Action::ImportHandwriting => self.import_handwriting(ctx),
             Action::ClearHandwriting => self.clear_handwriting(),
+            Action::DownloadModel(model) => crate::models::download(model, ctx),
             Action::TextResetAttributes => self.apply(Engine::text_selection_remove_attributes),
             Action::TextApplyFont => self.apply(Engine::text_apply_config_font),
             Action::TextToggleBold => self.toggle_text_attribute(TextAttribute::FontWeight(700)),
@@ -663,6 +673,7 @@ impl RnoteApp {
                 Source::Math(ink) => engine.replace_ink_with_formula(ink, text),
                 Source::Writing(ink) => engine.replace_ink_with_text(ink, text),
                 Source::Formula(formula) => engine.edit_formula(formula, text),
+                Source::NewFormula => engine.insert_formula(text),
             }
             .unwrap_or_else(|e| {
                 inserted = Err(e);
@@ -746,7 +757,11 @@ impl RnoteApp {
         self.apply(|engine| {
             let center = engine.camera.viewport_center();
             let zoom = new_zoom(engine).clamp(Camera::ZOOM_MIN, Camera::ZOOM_MAX);
-            engine.zoom_w_timeout(zoom) | engine.camera.set_viewport_center(center)
+            let flags = engine.zoom_w_timeout(zoom);
+            flags
+                | engine.camera_set_offset(
+                    center * engine.camera.total_zoom() - engine.camera.size() * 0.5,
+                )
         });
     }
 
@@ -770,14 +785,16 @@ impl RnoteApp {
         }
     }
 
-    /// Writes the color picker colors to every pen, and to the selection or text being edited.
+    /// Keep each drawing tool's colors independent, including while editing a selection.
     fn apply_colors(&mut self) {
         let (stroke, fill) = (from_color32(self.colors.0), from_color32(self.colors.1));
-        {
-            let mut config = self.engine_config.write();
-            config.pens_config.set_all_stroke_colors(stroke);
-            config.pens_config.set_all_fill_colors(fill);
-        }
+        let Some(pen) = self.engine().map(Engine::current_pen_style_w_override) else {
+            return;
+        };
+        self.engine_config
+            .write()
+            .pens_config
+            .set_pen_colors(pen, stroke, fill);
         self.apply(|engine| match engine.current_pen_style_w_override() {
             PenStyle::Typewriter => engine.text_change_color(stroke),
             PenStyle::Selector => {
@@ -810,7 +827,11 @@ impl RnoteApp {
         if let Some(colors) =
             pen.and_then(|pen| model::pen_colors(&self.engine_config.read().pens_config, pen))
         {
-            self.colors = (to_color32(colors.0), to_color32(colors.1));
+            let next = (to_color32(colors.0), to_color32(colors.1));
+            if next != self.colors {
+                self.colors = next;
+                self.color_picker.sync_active_swatch(next.0, next.1);
+            }
         }
     }
 
@@ -886,12 +907,15 @@ impl RnoteApp {
         {
             let config = self.engine_config.read();
             canvas_menu.zoom = engine.map_or(1.0, |engine| engine.camera.total_zoom());
+            canvas_menu.pdf_page_mode =
+                engine.is_some_and(|engine| engine.document.config.layout == Layout::FixedSize);
             canvas_menu.snap_positions = config.snap_positions;
             canvas_menu.pen_sounds = config.pen_sounds;
             app_menu.visual_debug = config.visual_debug;
         }
-        let (scheme, visual_debug) = (app_menu.color_scheme, app_menu.visual_debug);
+        let visual_debug = app_menu.visual_debug;
         let (snap_positions, pen_sounds) = (canvas_menu.snap_positions, canvas_menu.pen_sounds);
+        let pdf_page_mode_before = canvas_menu.pdf_page_mode;
         let was_diagram = self.diagram.is_mode_active();
         let mut diagram_mode = was_diagram;
         MainHeader {
@@ -908,11 +932,16 @@ impl RnoteApp {
             diagram_mode: &mut diagram_mode,
         }
         .show(ui, actions);
+        if canvas_menu.pdf_page_mode != pdf_page_mode_before {
+            let layout = if canvas_menu.pdf_page_mode {
+                Layout::FixedSize
+            } else {
+                Layout::ContinuousVertical
+            };
+            self.apply(|engine| engine.set_doc_layout(layout));
+        }
         if diagram_mode != was_diagram {
             self.diagram.set_mode_active(diagram_mode);
-        }
-        if self.settings.app_menu.color_scheme != scheme {
-            theme::set_color_scheme(ui.ctx(), self.settings.app_menu.color_scheme);
         }
         let canvas_menu = &self.settings.canvas_menu;
         let edited = (snap_positions, pen_sounds, visual_debug)
@@ -1087,6 +1116,8 @@ impl RnoteApp {
                 self.pens_sidebar.show(ui, pen, &mut pens_config, actions)
             });
             if edited {
+                pens_config.shaper_config.pencil =
+                    pens_config.brush_config.textured_options.clone();
                 self.engine_config.write().pens_config = pens_config;
                 if pen != PenStyle::Typewriter {
                     self.apply(Engine::reinstall_pen_current_style);
@@ -1206,6 +1237,12 @@ impl RnoteApp {
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
+        if let Some((snapshot, link)) = self.workspace.show(ctx, &mut self.documents, self.active) {
+            let mut doc = self.new_document(ctx);
+            doc.engine_mut().unwrap().load_snapshot(snapshot);
+            doc.shared = Some(link);
+            self.add_document(doc);
+        }
         shortcuts::shortcuts_window(ctx, &mut self.shortcuts_open);
         egui::Window::new(tr("About Rnote"))
             .open(&mut self.about_open)
@@ -1214,7 +1251,7 @@ impl RnoteApp {
             .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add(icons::icon(ui, "rnote", 128.0));
+                    ui.add(icons::icon(ui, theme::logo_icon(ui), 128.0));
                     ui.heading("Rnote");
                     ui.label(env!("CARGO_PKG_VERSION"));
                     ui.label(tr("Sketch and take handwritten notes"));
@@ -1285,6 +1322,7 @@ fn overlay<R>(
 impl eframe::App for RnoteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        theme::sync(&ctx, self.settings.app_menu.color_scheme);
         let mut actions = shortcuts::consume(&ctx);
         self.update_documents();
 
@@ -1574,6 +1612,7 @@ impl eframe::App for RnoteApp {
         store(storage, SETTINGS_KEY, &self.settings);
         store(storage, HANDWRITING_KEY, &self.enrollment.handwriting);
         store(storage, ENGINE_CONFIG_KEY, &*self.engine_config.read());
+        store(storage, "pen-width-presets", &self.pens_sidebar);
         store(
             storage,
             WORKSPACES_KEY,
@@ -1611,9 +1650,19 @@ mod tests {
         assert_eq!(restored.sidebar_page, SidebarPage::Settings);
         let mut original = EngineConfig::default();
         original.snap_positions = true;
+        original.pens_config.brush_config.solid_options.stroke_width = 3.1;
+        let mut sidebar = PensSidebar::default();
+        sidebar.brush_width.presets[0] = 3.1;
+        let restored: PensSidebar =
+            serde_json::from_str(&serde_json::to_string(&sidebar).unwrap()).unwrap();
+        assert_eq!(restored.brush_width.presets[0], 3.1);
         let config: EngineConfig =
             serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
         assert_eq!(config.snap_positions, original.snap_positions);
+        assert_eq!(
+            config.pens_config.brush_config.solid_options.stroke_width,
+            3.1
+        );
         assert_eq!(
             config.pens_config.brush_config.style,
             original.pens_config.brush_config.style

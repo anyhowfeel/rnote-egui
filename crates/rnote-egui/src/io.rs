@@ -513,7 +513,14 @@ impl Io {
                     task.failure.as_deref().unwrap_or("I/O failed")
                 );
                 if let Some(failure) = &task.failure {
-                    window.toasts.dispatch_error(failure);
+                    if failure == "Importing file failed" {
+                        let reason: String = err.to_string().chars().take(180).collect();
+                        window
+                            .toasts
+                            .dispatch_error(&format!("{failure} — {reason}"));
+                    } else {
+                        window.toasts.dispatch_error(failure);
+                    }
                     failed = true;
                 }
             }

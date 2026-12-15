@@ -71,7 +71,7 @@ pub fn pen_colors(config: &PensConfig, pen: PenStyle) -> Option<(Color, Color)> 
         }
         PenStyle::Shaper => {
             let (stroke, fill) = match config.shaper_config.style {
-                ShaperStyle::Smooth => (
+                ShaperStyle::Smooth | ShaperStyle::Textured => (
                     config.shaper_config.smooth_options.stroke_color,
                     config.shaper_config.smooth_options.fill_color,
                 ),
@@ -96,6 +96,29 @@ pub fn pen_colors(config: &PensConfig, pen: PenStyle) -> Option<(Color, Color)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_survive_brush_switches_and_restart() {
+        let mut config = PensConfig::default();
+        let yellow = Color::new(1., 1., 0., 1.);
+        for (style, color) in [
+            (BrushStyle::Solid, Color::BLACK),
+            (BrushStyle::Marker, yellow),
+            (BrushStyle::Textured, Color::WHITE),
+        ] {
+            config.brush_config.style = style;
+            config.set_pen_colors(PenStyle::Brush, color, Color::TRANSPARENT);
+        }
+        let mut restored: PensConfig = serde_json::from_value(snapshot(&config)).unwrap();
+        for (style, color) in [
+            (BrushStyle::Marker, yellow),
+            (BrushStyle::Solid, Color::BLACK),
+            (BrushStyle::Textured, Color::WHITE),
+        ] {
+            restored.brush_config.style = style;
+            assert_eq!(pen_colors(&restored, PenStyle::Brush).unwrap().0, color);
+        }
+    }
 
     #[test]
     fn color_roundtrip() {

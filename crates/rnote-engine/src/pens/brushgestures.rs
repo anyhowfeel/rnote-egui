@@ -236,15 +236,16 @@ fn visible_targets(excluded: StrokeKey, engine_view: &EngineViewMut) -> SnapTarg
 fn shape_style(brush_style: Style, pressure: f64) -> Style {
     let (curve, mut options) = match brush_style {
         Style::Smooth(options) => (options.pressure_curve, options),
+        Style::Textured(mut pencil) => {
+            pencil.stroke_width = pencil.pressure_curve.apply(pencil.stroke_width, pressure);
+            pencil.pressure_curve = PressureCurve::Const;
+            return Style::Textured(pencil);
+        }
         other => {
             let mut options = SmoothOptions::default();
             options.stroke_width = other.stroke_width();
             options.stroke_color = other.stroke_color();
-            let curve = match other {
-                Style::Textured(textured) => textured.pressure_curve,
-                _ => PressureCurve::Const,
-            };
-            (curve, options)
+            (PressureCurve::Const, options)
         }
     };
     options.stroke_width = curve.apply(options.stroke_width, pressure);
@@ -453,6 +454,45 @@ mod tests {
     }
 
     #[test]
+    fn live_highlighter_has_one_fill_before_lift() {
+        use crate::pens::pensconfig::brushconfig::BrushStyle;
+        use rnote_frame::Command;
+        for merge in [false, true] {
+            let mut engine = engine();
+            {
+                let mut config = engine.config.write();
+                let brush = &mut config.pens_config.brush_config;
+                brush.style = BrushStyle::Marker;
+                brush.marker_options.merge_highlights = merge;
+                brush.marker_options.stroke_color = Some(Color::new(1., 1., 0., 1.));
+                brush.marker_opacity = 0.4;
+            }
+            press(&mut engine, &line((100., 100.), (250., 100.)));
+            let frame = engine.render_frame(p2d::bounding_volume::Aabb::new(
+                Vector2::ZERO,
+                engine.camera.size(),
+            ));
+            let yellow: Vec<_> = frame
+                .commands
+                .iter()
+                .filter_map(|cmd| {
+                    let Command::Texture { texture, .. } = cmd else {
+                        return None;
+                    };
+                    texture
+                        .pixels
+                        .chunks_exact(4)
+                        .filter(|p| p[0] > 80 && p[1] > 80 && p[2] == 0)
+                        .map(|p| p[3])
+                        .max()
+                })
+                .collect();
+            assert_eq!(yellow.len(), 1, "merge {merge}, texture alphas {yellow:?}");
+            assert!((101..=103).contains(&yellow[0]));
+        }
+    }
+
+    #[test]
     fn holding_snaps_to_a_resizable_shape() {
         let mut engine = engine();
         press(&mut engine, &line((100.0, 100.0), (300.0, 102.0)));
@@ -469,6 +509,23 @@ mod tests {
             panic!("expected a line");
         };
         assert!(line.end.distance(drag_to) < 5.0, "{:?}", line.end);
+    }
+
+    #[test]
+    fn recognized_shapes_keep_pencil_and_line_pattern() {
+        use super::shape_style;
+        use rnote_compose::style::smooth::{LineStyle, SmoothOptions};
+        let pencil = Style::Textured(Default::default());
+        assert!(matches!(shape_style(pencil, 0.5), Style::Textured(_)));
+        for line in [LineStyle::Dotted, LineStyle::DashedEquidistant] {
+            let mut ink = SmoothOptions::default();
+            ink.update_line_style(line);
+            let Style::Smooth(shape) = shape_style(Style::Smooth(ink), 0.5) else {
+                panic!()
+            };
+            assert_eq!(shape.line_style, line);
+            assert!(!shape.piet_stroke_style.dash_pattern.is_empty());
+        }
     }
 
     #[test]

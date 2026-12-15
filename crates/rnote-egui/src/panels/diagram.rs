@@ -972,7 +972,16 @@ fn draw_shape_library(ui: &mut Ui, state: &mut DiagramUiState, actions: &mut Vec
 
 fn category_header(ui: &mut Ui, title: &str, count: usize, collapsed: bool) -> bool {
     let p = theme::palette(ui);
-    let desired = vec2(ui.available_width(), 22.0);
+    let count_text =
+        ui.painter()
+            .layout_no_wrap(count.to_string(), FontId::proportional(11.), p.fg_muted);
+    let heading = ui.painter().layout(
+        title.to_owned(),
+        FontId::proportional(13.),
+        p.fg,
+        (ui.available_width() - 30. - count_text.size().x).max(1.),
+    );
+    let desired = vec2(ui.available_width(), (heading.size().y + 6.).max(22.));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -1002,19 +1011,17 @@ fn category_header(ui: &mut Ui, title: &str, count: usize, collapsed: bool) -> b
             );
         }
 
-        ui.painter().text(
-            pos2(rect.left() + 18.0, cy),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(13.0),
+        ui.painter().galley(
+            pos2(rect.left() + 18., cy - heading.size().y / 2.),
+            heading,
             p.fg,
         );
-
-        ui.painter().text(
-            pos2(rect.right() - 4.0, cy),
-            Align2::RIGHT_CENTER,
-            format!("{count}"),
-            FontId::proportional(11.0),
+        ui.painter().galley(
+            pos2(
+                rect.right() - 4. - count_text.size().x,
+                cy - count_text.size().y / 2.,
+            ),
+            count_text,
             p.fg_muted,
         );
     }
@@ -1144,7 +1151,21 @@ fn handle_shape_drag_ghost(
 
 fn template_card(ui: &mut Ui, template: DiagramTemplateKind) -> Response {
     let p = theme::palette(ui);
-    let desired = vec2(ui.available_width(), 44.0);
+    let width = (ui.available_width() - 60.).max(1.);
+    let title = ui.painter().layout(
+        template.title().to_owned(),
+        FontId::proportional(12.5),
+        p.fg,
+        width,
+    );
+    let subtitle = ui.painter().layout(
+        template.subtitle().to_owned(),
+        FontId::proportional(10.5),
+        p.fg_muted,
+        width,
+    );
+    let height = title.size().y + 3. + subtitle.size().y;
+    let desired = vec2(ui.available_width(), (height + 10.).max(44.));
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -1156,7 +1177,10 @@ fn template_card(ui: &mut Ui, template: DiagramTemplateKind) -> Response {
         }
 
         // Mini template thumbnail on the left
-        let thumb_rect = Rect::from_min_size(rect.min + vec2(4.0, 5.0), vec2(42.0, 34.0));
+        let thumb_rect = Rect::from_min_size(
+            pos2(rect.left() + 4., rect.center().y - 17.),
+            vec2(42., 34.),
+        );
         ui.painter().rect(
             thumb_rect,
             CornerRadius::same(5),
@@ -1180,20 +1204,10 @@ fn template_card(ui: &mut Ui, template: DiagramTemplateKind) -> Response {
         );
 
         let text_x = thumb_rect.right() + 9.0;
-        ui.painter().text(
-            pos2(text_x, rect.center().y - 7.0),
-            Align2::LEFT_CENTER,
-            template.title(),
-            FontId::proportional(12.5),
-            if resp.hovered() { p.accent } else { p.fg },
-        );
-        ui.painter().text(
-            pos2(text_x, rect.center().y + 8.0),
-            Align2::LEFT_CENTER,
-            template.subtitle(),
-            FontId::proportional(10.5),
-            p.fg_muted,
-        );
+        let y = rect.center().y - height / 2.;
+        ui.painter()
+            .galley(pos2(text_x, y + title.size().y + 3.), subtitle, p.fg_muted);
+        ui.painter().galley(pos2(text_x, y), title, p.fg);
     }
     resp.on_hover_text(format!("Insert {} template", template.title()))
 }
@@ -3119,6 +3133,7 @@ fn draw_inline_text_editor(
         .order(Order::Background)
         .show(ctx, |ui| {
             ui.set_opacity(0.0);
+            ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
             let mut output = egui::TextEdit::multiline(&mut edit.text)
                 .desired_width(edit.screen_rect.width())
                 .show(ui);

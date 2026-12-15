@@ -1,57 +1,57 @@
 <div align="center">
-<img src="./crates/rnote-egui/data/icons/scalable/apps/rnote.svg" width="128" alt="Rnote egui fork logo">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./crates/rnote-egui/data/icons/scalable/apps/rnote-dark.svg">
+  <img src="./crates/rnote-egui/data/icons/scalable/apps/rnote.svg" width="104" alt="Rnote logo">
+</picture>
 
-# Rnote (egui fork)
+# Rnote
 
-Sketch, take handwritten notes, draw diagrams and collaborate in real time.
+### A sketchbook for notes, diagrams and PDF markup
+
+An independent egui-based fork of [Rnote](https://github.com/flxzt/rnote), with tools for drawing, annotating and sharing ideas.
+
+<a href="https://github.com/anyhowfeel/rnote-egui/releases"><strong>Download for Windows or Arch Linux</strong></a>
+
+<br><br>
+
+<img src="./misc/assets/rnote-showcase.svg" alt="Illustration of Rnote's pen toolbar, a marked-up PDF page and a connected diagram" width="100%">
+
+<sub>Illustration of the app's PDF, pen and diagram workflows.</sub>
 </div>
 
-> **This is an unofficial fork of [Rnote](https://github.com/flxzt/rnote) by flxzt, not the original project.**
-> It is not affiliated with or endorsed by the Rnote authors. For the official app, go to [rnote.flxzt.net](https://rnote.flxzt.net).
+> This is an unofficial fork maintained separately from the original Rnote project. It is not affiliated with or endorsed by the upstream authors. Visit [the original Rnote website](https://rnote.flxzt.net/) for the upstream project.
 
-## About this fork
+## What this fork adds
 
-- **Built with AI, under supervision.** The changes were written with an AI assistant that I directed and reviewed. They are tested, but they have not had the scrutiny of a long-running community project.
-- **No pull requests upstream.** I deliberately did not send these changes to Rnote. They are large, AI-assisted and shaped by my own needs, and I did not want to burden or pollute the upstream project with them.
-- **Made for me, shared for anyone.** The features are tailored to how I work. I publish a ready-to-use build in case it is useful to others, with no promise of support or of a roadmap.
-
-## What differs from Rnote
-
-- **egui interface** (eframe + wgpu) instead of GTK4/libadwaita. No system C libraries, a plain `cargo build` is enough.
-- **Diagram tool**: shapes, connectors, in-place text, arrow labels, database cardinality heads.
-- **Live collaboration**: encrypted peer-to-peer sessions, expiring single-use invites, host approval with a 6-digit check code, live cursors, selections and laser trails, and a follow mode.
+- **PDF editor** — annotate vector PDF pages, then add, duplicate or remove pages.
+- **Configurable pens** — solid, dashed and dotted strokes, textured drawing and a highlighter with optional non-stacking opacity.
+- **Diagrams** — place and edit shapes, connect nodes, and label connectors.
+- **Share a workspace** — browse shared folders and documents on your own server. Live collaboration between editors is available through peer-to-peer sessions.
+- **Insert LaTeX** — write a formula directly in text mode, with a live preview.
 - **Windows x64 installer** and an Arch Linux package.
 
-Everything else is Rnote: vector-based drawing, pressure-sensitive stylus input, selection tool, infinite canvas, Pdf, bitmap and Svg import, export to Svg, Pdf, Xopp, Png and Jpeg, and the native `.rnote` file format.
+The app also includes Rnote's vector drawing, pressure-sensitive stylus, infinite canvas, selection, PDF and image import, and export to SVG, PDF, Xopp, PNG and JPEG.
 
-## Support the original author
+### Handwriting recognition
 
-This fork exists thanks to flxzt's work. If you find it useful, please support the original developer, not me. The Donate entry in the app menu goes to him as well.
-
-<a href="https://liberapay.com/flxzt/donate"><img alt="Donate to flxzt using Liberapay" src="misc/assets/liberapay-donate-button.svg" width="60" height="20"></a>
+Text and formula recognition are optional. Enabling either feature starts downloading its model. Recognition currently needs a separate executable configured in Settings. That program performs inference and reports which devices it supports. Rnote does not yet include a built-in runner, so automatic GPU, NPU and CPU selection is not ready to use out of the box. See [model credits and licences](THIRD_PARTY_NOTICES.md).
 
 ## Download
 
-Get the latest build from the [Releases](https://github.com/anyhowfeel/rnote-egui/releases) page:
+Get the latest Windows installer or Arch package from [Releases](https://github.com/anyhowfeel/rnote-egui/releases).
 
-- **Windows**: `rnote-<version>-x64.msi`
-- **Arch Linux**: `rnote-<version>-*.pkg.tar.zst`, installed with `sudo pacman -U <file>`
+The Windows installer is unsigned, so SmartScreen may show a warning.
 
-The Windows installer is not code-signed, so SmartScreen may warn you.
-
-## Building
+## Build
 
 ```sh
 cargo build --release -p rnote-egui --bin rnote
 ```
 
-See [BUILDING.md](BUILDING.md) for details.
+See [BUILDING.md](BUILDING.md) for platform requirements.
 
-## License
+## Credits and licence
 
-GPL-3.0-or-later, like Rnote. See [LICENSE](LICENSE). Rnote is copyright of its authors, see [AUTHORS](AUTHORS).
+This fork is based on [Rnote](https://github.com/flxzt/rnote) by Felix Zwettler and its contributors. It is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE), [AUTHORS](AUTHORS) and [third-party notices](THIRD_PARTY_NOTICES.md).
 
-## Credits
-
-- [Rnote](https://github.com/flxzt/rnote) by flxzt and its contributors and translators, which this fork is entirely built on.
-- App icon: `notebook-pen` from [Lucide](https://lucide.dev), ISC license.
+If you find this fork useful, please consider supporting the original author through [Liberapay](https://liberapay.com/flxzt/donate).

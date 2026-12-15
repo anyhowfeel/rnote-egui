@@ -4,6 +4,7 @@ pub mod config;
 pub mod export;
 pub mod formula;
 pub(crate) mod frame;
+mod highlights;
 pub mod import;
 pub mod ink;
 pub mod rendering;
@@ -209,6 +210,8 @@ pub struct Engine {
     background_tile_texture: Option<rnote_frame::Texture>,
     #[serde(skip)]
     origin_indicator_texture: Option<rnote_frame::Texture>,
+    #[serde(skip)]
+    highlight_cache: std::sync::Mutex<Option<highlights::Cache>>,
 }
 
 /// Registers the fonts bundled with Rnote for text layout, once per process.
@@ -244,6 +247,7 @@ impl Default for Engine {
             tasks_rx: Some(EngineTaskReceiver(tasks_rx)),
             background_tile_texture: None,
             origin_indicator_texture: None,
+            highlight_cache: Default::default(),
         }
     }
 }
@@ -266,7 +270,9 @@ impl Engine {
         widget_flags |= self
             .penholder
             .reinstall_pen_current_style(&mut engine_view_mut!(self));
-        widget_flags |= self.doc_resize_to_fit_content();
+        if self.document.config.layout != Layout::FixedSize {
+            widget_flags |= self.doc_resize_to_fit_content();
+        }
         widget_flags.redraw = true;
         widget_flags.refresh_ui = true;
         widget_flags
@@ -365,7 +371,8 @@ impl Engine {
 
     /// Undo the latest changes.
     pub fn undo(&mut self, now: Instant) -> WidgetFlags {
-        self.store.undo(now)
+        self.restore_page_height(false)
+            | self.store.undo(now)
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
             | self.update_rendering_current_viewport()
@@ -373,10 +380,22 @@ impl Engine {
 
     /// Redo the latest changes.
     pub fn redo(&mut self, now: Instant) -> WidgetFlags {
-        self.store.redo(now)
+        self.restore_page_height(true)
+            | self.store.redo(now)
             | self.doc_resize_autoexpand()
             | self.current_pen_update_state()
             | self.update_rendering_current_viewport()
+    }
+
+    fn restore_page_height(&mut self, redo: bool) -> WidgetFlags {
+        let mut flags = WidgetFlags::default();
+        if self.document.config.layout == Layout::FixedSize
+            && let Some(h) = self.store.page_height_for_history(redo)
+        {
+            self.document.height = h;
+            flags.resize = true;
+        }
+        flags
     }
 
     pub fn can_undo(&self) -> bool {
@@ -437,7 +456,21 @@ impl Engine {
                             {
                                 // Only when the image scale is roughly the same as when the render task was started,
                                 // the new images are considered valid and can replace the old.
+                                // The camera can outrun a crop while its task is busy.
+                                // Request the missing area even if the user stopped panning.
+                                let current = self.camera.viewport();
+                                let needs_crop = matches!(&images, GeneratedContentImages::Partial { viewport, .. }
+                                    if !viewport.contains(&current))
+                                    && matches!(self.store.get_stroke_ref(key), Some(Stroke::VectorImage(v)) if v.bounds().intersects(&current));
                                 self.store.replace_rendering_with_images(key, images);
+                                if needs_crop {
+                                    self.store.regenerate_rendering_for_stroke_threaded(
+                                        self.engine_tasks_tx(),
+                                        key,
+                                        current,
+                                        image_scale,
+                                    );
+                                }
                             }
                             widget_flags.redraw = true;
                         }
@@ -540,6 +573,9 @@ impl Engine {
 
     /// Generate bounds for each page on the document which contains content.
     pub fn pages_bounds_w_content(&self, split_order: SplitOrder) -> Vec<Aabb> {
+        if self.document.config.layout == Layout::FixedSize {
+            return self.document.pages_bounds(split_order);
+        }
         let doc_bounds = self.document.bounds();
         let keys = self.store.stroke_keys_as_rendered();
 
@@ -586,7 +622,9 @@ impl Engine {
     ///
     /// Repeated calls to this function reset the timeout.
     pub fn zoom_w_timeout(&mut self, zoom: f64) -> WidgetFlags {
-        let widget_flags = self.camera.zoom_w_timeout(zoom, self.tasks_tx.clone());
+        let widget_flags =
+            self.camera
+                .zoom_w_timeout(zoom, self.tasks_tx.clone(), self.document.config.layout);
         self.rerender_diagram_for_zoom();
         widget_flags
     }
@@ -671,12 +709,52 @@ impl Engine {
         self.document.expand_autoexpand(&self.camera, &self.store)
     }
 
+    /// Page ownership follows the stroke center so crossing ink stays intact.
+    pub fn insert_fixed_page(&mut self, duplicate: bool) -> WidgetFlags {
+        let h = self.document.config.format.height();
+        if self.document.config.layout != Layout::FixedSize || h <= 0. {
+            return WidgetFlags::default();
+        }
+        let current = (self.camera.viewport().center().y / h)
+            .floor()
+            .max(0.)
+            .min((self.document.height / h).round() - 1.);
+        let keys = self.store.stroke_keys_as_rendered();
+        self.store.set_selected_keys(&keys, false);
+        let mut moved = Vec::new();
+        let mut copies = Vec::new();
+        for key in keys {
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            let page = (stroke.bounds().center().y / h).floor();
+            if page > current || (!duplicate && page == current) {
+                moved.push(key);
+            } else if duplicate && page == current {
+                let layer = self.store.layer(key);
+                copies.push(self.store.insert_stroke(stroke.clone(), layer));
+            }
+        }
+        if !copies.is_empty() {
+            self.remap_duplicate_ids(&copies);
+            moved.extend(copies);
+        }
+        let delta = Vector2::new(0., h);
+        self.store.translate_strokes(&moved, delta);
+        self.store.translate_strokes_images(&moved, delta);
+        let mut flags = self.doc_add_page_fixed_size() | self.current_pen_update_state();
+        flags.store_modified = true;
+        flags
+    }
+
     /// Add a page to the document when in fixed size layout.
     ///
     /// Document layout must be set to fixed-size.
     pub fn doc_add_page_fixed_size(&mut self) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
+        let before = self.document.height;
         if self.document.add_page_fixed_size() {
+            widget_flags |= self.store.record_page_resize(before, self.document.height);
             widget_flags |= self.update_rendering_current_viewport();
             widget_flags.resize = true;
         }
@@ -688,15 +766,43 @@ impl Engine {
     /// Document layout must be set to fixed-size.
     pub fn doc_remove_page_fixed_size(&mut self) -> WidgetFlags {
         let mut widget_flags = WidgetFlags::default();
+        let page_height = self.document.config.format.height();
+        if self.document.config.layout != Layout::FixedSize
+            || page_height <= 0.
+            || self.document.height <= page_height
+        {
+            return widget_flags;
+        }
+        let current_page = (self.camera.viewport().center().y / page_height)
+            .floor()
+            .max(0.)
+            .min((self.document.height / page_height).ceil() - 1.);
+        let keys = self.store.stroke_keys_as_rendered();
+        let mut removed = Vec::new();
+        let mut shifted = Vec::new();
+        for key in keys {
+            let Some(stroke) = self.store.get_stroke_ref(key) else {
+                continue;
+            };
+            let page = (stroke.bounds().center().y / page_height).floor();
+            if page == current_page {
+                removed.push(key);
+            } else if page > current_page {
+                shifted.push(key);
+            }
+        }
+        self.store.set_trashed_keys(&removed, true);
+        let delta = Vector2::new(0., -page_height);
+        self.store.translate_strokes(&shifted, delta);
+        self.store.translate_strokes_images(&shifted, delta);
+        let before = self.document.height;
         if self.document.remove_page_fixed_size() {
-            self.store.set_trashed_keys(
-                &self
-                    .store
-                    .keys_below_y(self.document.y + self.document.height),
-                true,
-            );
-            widget_flags |= self.record(Instant::now()) | self.update_rendering_current_viewport();
+            widget_flags |= self.store.record_page_resize(before, self.document.height)
+                | self.camera_set_offset(self.camera.offset())
+                | self.current_pen_update_state()
+                | self.update_rendering_current_viewport();
             widget_flags.resize = true;
+            widget_flags.store_modified = true;
         }
         widget_flags
     }
@@ -834,10 +940,19 @@ impl Engine {
 
     pub fn duplicate_selection(&mut self) -> WidgetFlags {
         let new_selected = self.store.duplicate_selection();
+        self.remap_duplicate_ids(&new_selected);
+        self.store.update_geometry_for_strokes(&new_selected);
+        self.current_pen_update_state()
+            | self.doc_resize_autoexpand()
+            | self.record(Instant::now())
+            | self.update_rendering_current_viewport()
+    }
+
+    fn remap_duplicate_ids(&mut self, new_selected: &[StrokeKey]) {
         // Remap DiagramIds on duplicated DiagramNodes & DiagramConnectors so duplicates are independent
         // and never collide in widget IDs or connector lookups.
         let mut id_map = std::collections::HashMap::new();
-        for &key in &new_selected {
+        for &key in new_selected {
             if let Some(Stroke::DiagramNode(node)) = self.store.get_stroke_mut(key) {
                 let new_id = crate::diagram::DiagramId::new();
                 id_map.insert(node.id, new_id);
@@ -853,7 +968,7 @@ impl Engine {
             })
         {
             let lookup = crate::diagram::ops::collect_diagram_nodes(&self.store);
-            for &key in &new_selected {
+            for &key in new_selected {
                 if let Some(Stroke::DiagramConnector(conn)) = self.store.get_stroke_mut(key) {
                     conn.id = crate::diagram::DiagramId::new();
                     if let crate::diagram::ConnectorEndpoint::Attached { node_id, .. } =
@@ -875,11 +990,6 @@ impl Engine {
             }
             crate::diagram::ops::reroute_all_connectors(&mut self.store);
         }
-        self.store.update_geometry_for_strokes(&new_selected);
-        self.current_pen_update_state()
-            | self.doc_resize_autoexpand()
-            | self.record(Instant::now())
-            | self.update_rendering_current_viewport()
     }
 
     pub fn trash_selection(&mut self) -> WidgetFlags {
@@ -1171,7 +1281,15 @@ impl Engine {
     ) {
         let mut nodes = Vec::new();
         let mut selected_connectors = 0usize;
-        for key in self.store.stroke_keys_as_rendered() {
+        let mut diagram_keys = self.store.stroke_keys_unordered();
+        diagram_keys.retain(|&key| {
+            matches!(
+                self.store.get_stroke_ref(key),
+                Some(Stroke::DiagramNode(_) | Stroke::DiagramConnector(_))
+            )
+        });
+        self.store.sort_keys_chrono(&mut diagram_keys);
+        for key in diagram_keys {
             let selected = self.store.selected(key).unwrap_or(false);
             let Some(stroke) = self.store.get_stroke_ref(key) else {
                 continue;
@@ -1608,6 +1726,9 @@ impl Engine {
         }
         let mut to_select = Vec::new();
         for key in self.store.stroke_keys_as_rendered() {
+            if !self.store.can_select(key) {
+                continue;
+            }
             let Some(stroke) = self.store.get_stroke_ref(key) else {
                 continue;
             };
@@ -1643,7 +1764,9 @@ impl Engine {
     /// Hit-tests diagram elements at `doc_pos` returning `(key, is_connector)`.
     /// Checks `DiagramNode`s in reverse render order first, then `DiagramConnector`s by distance.
     pub fn diagram_hit_test(&self, doc_pos: Vector2, tolerance: f64) -> Option<(StrokeKey, bool)> {
-        let rendered = self.store.stroke_keys_as_rendered();
+        // A locked PDF covers the whole page. It must leave the press free for a marquee.
+        let mut rendered = self.store.stroke_keys_as_rendered();
+        rendered.retain(|&key| self.store.can_select(key));
 
         // 1. Check diagram nodes in reverse render order (topmost first).
         for &key in rendered.iter().rev() {

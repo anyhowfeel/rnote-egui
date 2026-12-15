@@ -46,6 +46,8 @@ pub struct CanvasMenuState {
     pub pen_sounds: bool,
     pub touch_drawing: bool,
     pub block_pinch_zoom: bool,
+    #[serde(skip)]
+    pub pdf_page_mode: bool,
 }
 
 impl Default for CanvasMenuState {
@@ -57,6 +59,7 @@ impl Default for CanvasMenuState {
             pen_sounds: false,
             touch_drawing: false,
             block_pinch_zoom: false,
+            pdf_page_mode: false,
         }
     }
 }
@@ -119,6 +122,12 @@ pub fn app_menu_contents(ui: &mut Ui, state: &mut AppMenuState, actions: &mut Ve
     item(ui, &tr("New Window"), Action::NewWindow, actions);
     item(ui, &tr("New"), Action::NewTab, actions);
     item(ui, &tr("Open"), Action::OpenDoc, actions);
+    item(
+        ui,
+        &tr("Shared Workspace…"),
+        Action::SharedWorkspace,
+        actions,
+    );
     item(ui, &tr("Save"), Action::SaveDoc, actions);
     item(ui, &tr("Save As"), Action::SaveDocAs, actions);
     item(ui, &tr("Print"), Action::PrintDoc, actions);
@@ -176,6 +185,8 @@ pub fn app_menu_contents(ui: &mut Ui, state: &mut AppMenuState, actions: &mut Ve
 }
 
 pub fn canvas_menu_contents(ui: &mut Ui, state: &mut CanvasMenuState, actions: &mut Vec<Action>) {
+    ui.checkbox(&mut state.pdf_page_mode, tr("PDF Page Mode"));
+    ui.separator();
     ui.columns(5, |cols| {
         cols[0].vertical_centered(|ui| {
             icon_item(
@@ -258,6 +269,18 @@ pub fn canvas_menu_contents(ui: &mut Ui, state: &mut CanvasMenuState, actions: &
         });
     });
     ui.separator();
+    item(
+        ui,
+        &tr("Insert Blank Page Before Current"),
+        Action::InsertPage,
+        actions,
+    );
+    item(
+        ui,
+        &tr("Duplicate Current Page"),
+        Action::DuplicatePage,
+        actions,
+    );
     ui.checkbox(&mut state.snap_positions, tr("Snap Positions"));
     ui.checkbox(
         &mut state.respect_borders,

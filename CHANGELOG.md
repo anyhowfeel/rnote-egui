@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.1 - Unreleased
+
+- Annotate PDFs on fixed pages, insert blank pages, duplicate pages and delete pages.
+- Draw dashed and dotted strokes, use a textured pencil and choose whether overlapping highlights darken.
+- Insert and edit LaTeX formulas with a live preview.
+- Browse and publish documents in a self-hosted [shared workspace](server/README.md).
+- Download optional handwriting models in Settings. Converting handwriting to text or LaTeX still requires a compatible external recognizer.
+
 ## 0.15.0 - 2026-12-09
 
 ### Added

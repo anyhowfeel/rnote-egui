@@ -182,7 +182,7 @@ impl PenBehaviour for Brush {
                     path_builder,
                     current_stroke_key,
                     track,
-                    ..
+                    preview_style,
                 },
                 pen_event,
             ) => {
@@ -227,6 +227,13 @@ impl PenBehaviour for Brush {
                             );
                         }
 
+                        if let Style::Smooth(o) = preview_style
+                            && !o.piet_stroke_style.dash_pattern.is_empty()
+                            && let Some(Stroke::BrushStroke(brush)) =
+                                engine_view.store.get_stroke_ref(*current_stroke_key)
+                        {
+                            o.piet_stroke_style.dash_offset = brush.dash_distance();
+                        }
                         PenProgress::InProgress
                     }
                     BuilderProgress::Finished(segments) => {
@@ -328,17 +335,15 @@ impl PenBehaviour for Brush {
 
 impl DrawableOnDoc for Brush {
     fn bounds_on_doc(&self, engine_view: &EngineView) -> Option<Aabb> {
-        let style = engine_view
-            .config
-            .pens_config
-            .brush_config
-            .style_for_current_options();
-
         match &self.state {
-            BrushState::Idle | BrushState::Snapped(_) => None,
-            BrushState::Drawing { path_builder, .. } => {
-                path_builder.bounds(&style, engine_view.camera.zoom())
+            BrushState::Drawing {
+                path_builder,
+                preview_style,
+                ..
+            } if !BrushStroke::needs_single_fill(preview_style) => {
+                path_builder.bounds(preview_style, engine_view.camera.zoom())
             }
+            _ => None,
         }
     }
 
@@ -356,17 +361,9 @@ impl DrawableOnDoc for Brush {
                 preview_style,
                 ..
             } => {
-                match engine_view.config.pens_config.brush_config.style {
-                    BrushStyle::Marker => {
-                        // Don't draw the marker, as the pen would render on top of other strokes, while the stroke itself would render underneath them.
-                    }
-                    BrushStyle::Solid | BrushStyle::Textured => {
-                        path_builder.draw_styled(
-                            cx,
-                            preview_style,
-                            engine_view.camera.total_zoom(),
-                        );
-                    }
+                // The complete translucent path is already painted in the stroke layer.
+                if !BrushStroke::needs_single_fill(preview_style) {
+                    path_builder.draw_styled(cx, preview_style, engine_view.camera.total_zoom());
                 }
             }
         }
@@ -380,18 +377,11 @@ impl Brush {
     const INPUT_OVERSHOOT: f64 = 30.0;
 
     fn get_preview_style(engine_view: &EngineView) -> Style {
-        let mut style = engine_view
+        engine_view
             .config
             .pens_config
             .brush_config
-            .style_for_current_options();
-
-        if let Some(mut stroke_color) = style.stroke_color() {
-            stroke_color.a = 1.0;
-            style.set_stroke_color(stroke_color);
-        }
-
-        style
+            .style_for_current_options()
     }
 }
 

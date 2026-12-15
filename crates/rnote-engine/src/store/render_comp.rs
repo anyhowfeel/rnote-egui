@@ -62,6 +62,8 @@ impl RenderedImage {
 pub struct RenderComponent {
     pub(super) state: RenderCompState,
     pub(super) images: Vec<RenderedImage>,
+    /// Translucent samples must be filled together until the final texture arrives.
+    live_ink: bool,
     /// Identifies the newest render task, so results of superseded tasks are discarded.
     pub(super) generation: u64,
 }
@@ -75,8 +77,22 @@ impl RenderComponent {
             GeneratedContentImages::Full(images) => (images, RenderCompState::Complete),
         };
         match RenderedImage::try_from_images(images) {
-            Ok(images) => {
+            Ok(mut images) => {
+                // Crops share the same page preview. Keep its GPU texture ID
+                // so scrolling doesn't upload the preview again for every crop.
+                if images.len() == 2
+                    && let Some(old) = self.images.first()
+                {
+                    let new = &mut images[0];
+                    if std::sync::Arc::ptr_eq(&old.image.data, &new.image.data)
+                        && old.image.pixel_width == new.image.pixel_width
+                        && old.image.pixel_height == new.image.pixel_height
+                    {
+                        new.texture = old.texture.clone();
+                    }
+                }
                 self.images = images;
+                self.live_ink = false;
                 self.state = state;
             }
             Err(e) => {
@@ -97,6 +113,7 @@ impl RenderComponent {
     }
 
     fn clear(&mut self) {
+        self.live_ink = false;
         self.images.clear();
         self.state = RenderCompState::Dirty;
     }
@@ -263,22 +280,31 @@ impl StrokeStore {
         viewport: Aabb,
         image_scale: f64,
     ) {
-        let keys = self.render_components.keys().collect::<Vec<StrokeKey>>();
-
-        for key in keys {
-            if let Some(stroke) = self.stroke_components.get(key)
-                && let Some(render_comp) = self.render_components.get_mut(key)
-            {
-                let tasks_tx = tasks_tx.clone();
+        let margin = viewport.extents() * VIEWPORT_EXTENTS_MARGIN_FACTOR;
+        let extended = viewport.extend_by(margin);
+        // Start nearby full pages before they reach the screen. Limit the
+        // additional distance to one screen or 1536 physical pixels.
+        let mut ahead = margin;
+        ahead.y = ahead.y.max(viewport.extents().y.min(1536. / image_scale));
+        let prefetch = viewport.extend_by(ahead);
+        for (key, render_comp) in self.render_components.iter_mut() {
+            if let Some(stroke) = self.stroke_components.get(key) {
                 let stroke_bounds = stroke.bounds();
-                let viewport_extended =
-                    viewport.extend_by(viewport.extents() * VIEWPORT_EXTENTS_MARGIN_FACTOR);
-
-                // skip and clear image buffer if stroke is not in viewport
-                if !viewport_extended.intersects(&stroke_bounds) {
+                let pdf = matches!(stroke.as_ref(), Stroke::VectorImage(_))
+                    && self
+                        .chrono_components
+                        .get(key)
+                        .is_some_and(|c| c.layer == super::chrono_comp::StrokeLayer::Document);
+                let full_page = pdf && {
+                    let pixels = (stroke_bounds.extents() * image_scale).ceil();
+                    pixels.max_element() <= 4096. && pixels.element_product() <= 4_194_304.
+                };
+                let region = if full_page { prefetch } else { extended };
+                if !region.intersects(&stroke_bounds) {
                     render_comp.clear();
                     continue;
                 }
+                let viewport_extended = if full_page { stroke_bounds } else { extended };
 
                 // only check if rerendering is not forced
                 if !force_regenerate {
@@ -292,13 +318,16 @@ impl StrokeStore {
                             /// the edges of the viewport of the current rendered images.
                             const VIEWPORT_EXTENTS_MARGIN_RERENDER_THRESHOLD: f64 = 0.7;
 
-                            if old_viewport.contains(
-                                &(viewport.extend_by(
-                                    viewport.extents()
-                                        * VIEWPORT_EXTENTS_MARGIN_FACTOR
-                                        * VIEWPORT_EXTENTS_MARGIN_RERENDER_THRESHOLD,
-                                )),
-                            ) {
+                            let needed = viewport
+                                .extend_by(margin * VIEWPORT_EXTENTS_MARGIN_RERENDER_THRESHOLD);
+                            // Panning across the margin outside a page doesn't
+                            // expose any additional pixels on that page.
+                            if old_viewport.contains(&needed)
+                                || (pdf
+                                    && needed
+                                        .intersection(&stroke_bounds)
+                                        .is_none_or(|visible| old_viewport.contains(&visible)))
+                            {
                                 continue;
                             }
                         }
@@ -311,6 +340,7 @@ impl StrokeStore {
                 render_comp.generation += 1;
                 let generation = render_comp.generation;
                 let stroke = stroke.clone();
+                let tasks_tx = tasks_tx.clone();
 
                 // Spawn a new thread for image rendering
                 rayon::spawn(
@@ -357,6 +387,12 @@ impl StrokeStore {
         {
             match stroke.as_ref() {
                 Stroke::BrushStroke(brushstroke) => {
+                    // Individual round caps overlap along the stroke. Alpha compositing
+                    // these small images makes every join darker while the pen is down.
+                    if crate::strokes::BrushStroke::needs_single_fill(&brushstroke.style) {
+                        render_comp.live_ink = true;
+                        return;
+                    }
                     match brushstroke.gen_image_for_last_segments(n_last_segments, image_scale) {
                         Ok(Some(image)) => {
                             render_comp.append_images(vec![image]);
@@ -416,6 +452,12 @@ impl StrokeStore {
                 | GeneratedContentImages::Full(images) => render_comp.append_images(images),
             }
         }
+    }
+
+    pub(crate) fn has_live_ink(&self, key: StrokeKey) -> bool {
+        self.render_components
+            .get(key)
+            .is_some_and(|render| render.live_ink)
     }
 
     pub(crate) fn push_stroke_key_to_frame(

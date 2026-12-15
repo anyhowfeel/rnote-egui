@@ -3,6 +3,7 @@
 use super::actions::Action;
 use super::form;
 use super::model::*;
+use crate::models::{ModelId, Status};
 use crate::widgets::choice::{self, Choice};
 use crate::widgets::i18n::{tr, trc};
 use crate::widgets::iconpicker;
@@ -147,6 +148,46 @@ pub struct RecognizerSettings {
     pub program: PathBuf,
     /// The languages a text recognizer is to expect. Any if empty.
     pub languages: Vec<Language>,
+    pub device: Device,
+}
+
+/// What a recognizer runs its model on. A machine may lack all but the CPU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    /// The best the machine has.
+    #[default]
+    Auto,
+    Cpu,
+    Npu,
+    Gpu,
+}
+
+impl Device {
+    /// As recognizer programs name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Npu => "npu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Cpu, Self::Npu, Self::Gpu]
+            .into_iter()
+            .find(|d| d.name() == name)
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Auto => tr("Automatic"),
+            Self::Cpu => tr("Processor"),
+            Self::Npu => tr("Neural Processor (NPU)"),
+            Self::Gpu => tr("Graphics Card"),
+        }
+    }
 }
 
 /// Serialized as the language code recognizers are sent.
@@ -262,19 +303,25 @@ impl SettingsPanel {
                     general_group(ui, target.app, &mut target.engine.optimize_epd);
                     recognizer_group(
                         ui,
-                        &tr("Formula Recognition"),
-                        &tr("Handwriting to LaTeX"),
-                        &tr("Offer to convert selected handwriting to a formula"),
+                        [
+                            &tr("Formula Recognition"),
+                            &tr("Handwriting to LaTeX"),
+                            &tr("Offer to convert selected handwriting to a formula"),
+                        ],
                         target.formula,
+                        Some(ModelId::Formula),
                         None,
                         actions,
                     );
                     recognizer_group(
                         ui,
-                        &tr("Text Recognition"),
-                        &tr("Handwriting to Text"),
-                        &tr("Offer to convert selected handwriting to typed text"),
+                        [
+                            &tr("Text Recognition"),
+                            &tr("Handwriting to Text"),
+                            &tr("Offer to convert selected handwriting to typed text"),
+                        ],
                         target.text,
+                        Some(ModelId::Text),
                         Some(target.handwriting_samples),
                         actions,
                     );
@@ -560,18 +607,24 @@ fn general_group(ui: &mut Ui, app: &mut AppSettings, optimize_epd: &mut bool) {
     });
 }
 
+/// `names` are the title of the group, then the label and the description of its switch.
 /// `handwriting_samples` is given for a text recognizer, which can learn from them.
 fn recognizer_group(
     ui: &mut Ui,
-    title: &str,
-    label: &str,
-    description: &str,
+    names: [&str; 3],
     recognizer: &mut RecognizerSettings,
+    model: Option<ModelId>,
     handwriting_samples: Option<usize>,
     actions: &mut Vec<Action>,
 ) {
+    let [title, label, description] = names;
     form::group(ui, title, |ui| {
-        form::switch_row(ui, label, description, &mut recognizer.enabled);
+        if form::switch_row(ui, label, description, &mut recognizer.enabled).changed()
+            && recognizer.enabled
+            && let Some(model) = model
+        {
+            crate::models::download(model, ui.ctx());
+        }
         ui.add_enabled_ui(recognizer.enabled, |ui| {
             ui.label(tr("Recognizer Program"));
             let mut path = recognizer.program.display().to_string();
@@ -587,8 +640,21 @@ fn recognizer_group(
                 recognizer.program = program;
             }
             if recognizer.enabled && !recognizer.available() {
-                ui.label(egui::RichText::new(tr("No program found at this path")).weak());
+                ui.label(
+                    egui::RichText::new(tr("No program found at this path"))
+                        .weak()
+                        .small(),
+                );
+                ui.label(
+                    egui::RichText::new(tr("A compatible recognizer program is required"))
+                        .weak()
+                        .small(),
+                );
             }
+            if let Some(model) = model {
+                model_row(ui, model, actions);
+            }
+            device_row(ui, recognizer);
             if let Some(samples) = handwriting_samples {
                 languages_row(ui, &mut recognizer.languages);
                 handwriting_rows(ui, samples, actions);
@@ -877,4 +943,45 @@ mod tests {
             assert!(crate::widgets::icons::exists(cursor.name()));
         }
     }
+}
+
+/// Offers to download the model a recognizer program loads, and credits its authors.
+fn model_row(ui: &mut Ui, model: ModelId, actions: &mut Vec<Action>) {
+    let status = model.status();
+    ui.horizontal(|ui| {
+        let (label, enabled) = match status {
+            Status::Installed => (tr("Model Installed, Download Again"), true),
+            Status::Downloading => (tr("Downloading…"), false),
+            Status::Idle | Status::Failed(_) => (tr("Download Model"), true),
+        };
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            actions.push(Action::DownloadModel(model));
+        }
+    });
+    if let Status::Failed(error) = status {
+        ui.label(egui::RichText::new(error).weak());
+    }
+    ui.label(egui::RichText::new(model.credit()).weak().small());
+}
+
+/// Offers the devices the recognizer program says the machine has, which are only known once it answered.
+fn device_row(ui: &mut Ui, recognizer: &mut RecognizerSettings) {
+    let Some(devices) = crate::recognition::devices(&recognizer.program, ui.ctx())
+        .filter(|devices| devices.len() > 2)
+    else {
+        return;
+    };
+    if !devices.contains(&recognizer.device) {
+        recognizer.device = Device::Auto;
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr("Run On"));
+        egui::ComboBox::from_id_salt(("recognizer-device", &recognizer.program))
+            .selected_text(recognizer.device.label())
+            .show_ui(ui, |ui| {
+                for device in devices {
+                    ui.selectable_value(&mut recognizer.device, device, device.label());
+                }
+            });
+    });
 }

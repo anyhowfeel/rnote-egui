@@ -10,7 +10,7 @@ mod text;
 pub use context::{Brush, Image, RenderCx};
 pub use limits::{RENDER_LIMITS, SYNC_LIMITS, SvgLimits, check_svg_limits};
 pub use pdf::{PdfPage, svg_pages_to_pdf};
-pub use raster::{rasterize_svg, render_raster};
+pub use raster::{rasterize_svg, rasterize_svg_tree_region, render_raster};
 use std::sync::{Arc, LazyLock, RwLock};
 pub use svg::{render_svg, with_svg_text};
 pub use text::{Text, TextLayout, TextLayoutBuilder, font_families, register_font};

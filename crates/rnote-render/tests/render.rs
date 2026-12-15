@@ -3,7 +3,10 @@ use piet::{
     Color, FontFamily, ImageFormat, InterpolationMode, RenderContext, StrokeStyle, Text,
     TextAttribute, TextLayout, TextLayoutBuilder,
 };
-use rnote_render::{PdfPage, Pixels, rasterize_svg, render_raster, render_svg, svg_pages_to_pdf};
+use rnote_render::{
+    PdfPage, Pixels, parse_svg, rasterize_svg, rasterize_svg_tree_region, render_raster,
+    render_svg, svg_pages_to_pdf,
+};
 
 fn pixel(pixels: &Pixels, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * pixels.width + x) * 4) as usize;
@@ -57,6 +60,84 @@ fn raster_fill_stroke_transform() {
     let premultiplied_green = pixel(&pixels, 20, 30);
     assert_eq!(premultiplied_green[3], 128);
     assert!(premultiplied_green[1] <= 128);
+}
+
+#[test]
+fn raster_svg_tree_region_crops_without_reparsing() {
+    let tree = parse_svg(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20" viewBox="0 0 30 20"><rect x="8" y="4" width="8" height="8" fill="red"/></svg>"#,
+    )
+    .unwrap();
+    let crop = rasterize_svg_tree_region(&tree, 1.0, 10.0, 5.0, 10.0, 10.0).unwrap();
+
+    assert_eq!((crop.width, crop.height), (10, 10));
+    assert_eq!(pixel(&crop, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&crop, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&crop, 8, 5), [0, 0, 0, 0]);
+}
+
+/// Crops of clipped layers are rendered on canvas-sized buffers; they must match stock resvg.
+#[test]
+fn raster_svg_tree_region_clipped_layers_match_resvg() {
+    use base64::Engine;
+    let mut texel = tiny_skia::Pixmap::new(4, 4).unwrap();
+    texel.fill(tiny_skia::Color::from_rgba8(0, 128, 255, 255));
+    let png = base64::engine::general_purpose::STANDARD.encode(texel.encode_png().unwrap());
+    let tree = parse_svg(&wrap_document(
+        &format!(
+            r##"<defs>
+                <clipPath id="page"><rect x="2" y="2" width="96" height="76"/></clipPath>
+                <clipPath id="crop"><rect x="20.3" y="10.7" width="30" height="25"/></clipPath>
+                <clipPath id="nested" clip-path="url(#crop)"><rect x="35" y="0" width="40" height="80"/></clipPath>
+                <clipPath id="away"><rect x="80" y="60" width="5" height="5"/></clipPath>
+            </defs>
+            <rect width="100%" height="100%" fill="white"/>
+            <g clip-path="url(#page)">
+                <path d="M4,50 L94,50" transform="translate(1 0)" stroke="black" stroke-width="0.6"/>
+                <g clip-path="url(#crop)">
+                    <image x="10" y="5" width="60" height="40" preserveAspectRatio="none"
+                        style="image-rendering: pixelated" href="data:image/png;base64,{png}"/>
+                </g>
+                <g clip-path="url(#nested)"><rect x="0" y="0" width="100" height="80" fill="red" fill-opacity="0.5"/></g>
+                <g clip-path="url(#away)"><rect x="10" y="60" width="20" height="10" fill="lime"/></g>
+                <g opacity="0.5"><circle cx="70" cy="65" r="8" fill="purple"/></g>
+            </g>"##
+        ),
+        100.0,
+        80.0,
+    ))
+    .unwrap();
+    let mut worst = 0;
+    for (scale, x, y, w, h) in [
+        (1.0, 0.0, 0.0, 100.0, 80.0),
+        (4.0, 21.3, 11.1, 20.0, 15.0),
+        (8.0, 30.0, 30.0, 12.0, 10.0),
+        (16.0, 44.7, 25.2, 6.0, 5.0),
+        (3.0, 0.0, 45.0, 100.0, 35.0),
+    ] {
+        let crop = rasterize_svg_tree_region(&tree, scale, x, y, w, h).unwrap();
+        let mut reference = tiny_skia::Pixmap::new(crop.width, crop.height).unwrap();
+        let s = scale as f32;
+        let ts = tiny_skia::Transform::from_scale(s, s).post_translate(-x as f32 * s, -y as f32 * s);
+        resvg::render(&tree, ts, &mut reference.as_mut());
+        for (a, b) in crop.data.iter().zip(reference.data()) {
+            worst = worst.max(a.abs_diff(*b));
+        }
+    }
+    // One anti-aliasing step at most, from float rounding of the layer offset.
+    assert!(worst <= 16, "worst channel difference {worst}");
+
+    let full = rasterize_svg_tree_region(&tree, 1.0, 0.0, 0.0, 100.0, 80.0).unwrap();
+    // Image inside its crop, and cut where the crop ends.
+    assert_eq!(pixel(&full, 25, 15), [0, 128, 255, 255]);
+    assert_eq!(pixel(&full, 15, 15), [255, 255, 255, 255]);
+    // The nested clip only paints where both rectangles overlap.
+    assert_ne!(pixel(&full, 40, 20), pixel(&full, 25, 20));
+    assert_eq!(pixel(&full, 40, 40), [255, 255, 255, 255]);
+    // Content clipped away entirely stays hidden.
+    assert_eq!(pixel(&full, 15, 65), [255, 255, 255, 255]);
+    // A horizontal stroke has no fill bounds but must still be drawn.
+    assert!(pixel(&full, 50, 50)[0] < 200);
 }
 
 #[test]

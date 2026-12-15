@@ -269,7 +269,13 @@ impl Engine {
     ) -> oneshot::Receiver<anyhow::Result<Vec<(Stroke, Option<StrokeLayer>)>>> {
         let (oneshot_sender, oneshot_receiver) =
             oneshot::channel::<anyhow::Result<Vec<(Stroke, Option<StrokeLayer>)>>>();
-        let pdf_import_prefs = self.config.read().import_prefs.pdf_import_prefs;
+        let mut pdf_import_prefs = self.config.read().import_prefs.pdf_import_prefs;
+        let layer = if pdf_import_prefs.adjust_document {
+            pdf_import_prefs.page_spacing = PdfImportPageSpacing::OnePerDocumentPage;
+            StrokeLayer::Document
+        } else {
+            StrokeLayer::Image
+        };
         let format = self.document.config.format;
         let insert_pos = if self
             .config
@@ -296,7 +302,7 @@ impl Engine {
                             password,
                         )?
                         .into_iter()
-                        .map(|s| (Stroke::BitmapImage(s), Some(StrokeLayer::Document)))
+                        .map(|s| (Stroke::BitmapImage(s), Some(layer)))
                         .collect::<Vec<(Stroke, Option<StrokeLayer>)>>();
                         Ok(bitmapimages)
                     }
@@ -310,7 +316,7 @@ impl Engine {
                             password,
                         )?
                         .into_iter()
-                        .map(|s| (Stroke::VectorImage(s), Some(StrokeLayer::Document)))
+                        .map(|s| (s, Some(layer)))
                         .collect::<Vec<(Stroke, Option<StrokeLayer>)>>();
                         Ok(vectorimages)
                     }
@@ -349,6 +355,11 @@ impl Engine {
         }
 
         if adjust_document {
+            // PDF pages are composited on white. Match blank inserts and the
+            // automatic diagram label contrast to the actual paper.
+            self.document.config.background.color = rnote_compose::Color::WHITE;
+            self.document.config.background.pattern =
+                crate::document::background::PatternStyle::None;
             let max_size = strokes
                 .iter()
                 .map(|(stroke, _)| stroke.bounds().extents())
@@ -365,6 +376,13 @@ impl Engine {
 
         // resize after the strokes are inserted, but before they are set selected
         widget_flags |= self.doc_resize_to_fit_content();
+        if adjust_document {
+            let x = (self.document.x + self.document.width * 0.5) * self.camera.total_zoom()
+                - self.camera.size().x * 0.5;
+            widget_flags |=
+                self.camera_set_offset(Vector2::new(x, -crate::Camera::OVERSHOOT_VERTICAL));
+            widget_flags |= self.update_content_rendering_current_viewport();
+        }
         if select {
             self.store.set_selected_keys(&inserted, true);
         }
@@ -394,6 +412,23 @@ impl Engine {
             formula.translate(area.center() - formula.bounds().center());
             Ok(Stroke::VectorImage(formula))
         })
+    }
+
+    /// Typeset a new formula in the middle of the view, in the color text is typed in.
+    pub fn insert_formula(&mut self, latex: &str) -> anyhow::Result<WidgetFlags> {
+        let color = self
+            .config
+            .read()
+            .pens_config
+            .typewriter_config
+            .text_style
+            .color;
+        let mut formula = VectorImage::from_formula(Formula {
+            latex: latex.to_owned(),
+            color,
+        })?;
+        formula.translate(self.camera.viewport_center() - formula.bounds().center());
+        Ok(self.insert_selected(Stroke::VectorImage(formula)))
     }
 
     /// Replace handwriting with typed text of the same color, about as large and in its place.

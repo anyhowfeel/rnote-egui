@@ -13,7 +13,7 @@ use eframe::egui::{self, Ui};
 use rnote_engine::diagram::node::NodeTextStyle;
 
 /// UI state of the pens sidebar that is not part of the engine config.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PensSidebar {
     pub brush_width: StrokeWidthPicker,
     pub shaper_width: StrokeWidthPicker,
@@ -65,8 +65,238 @@ impl PensSidebar {
     }
 }
 
+fn stroke_menu(
+    ui: &mut Ui,
+    options: &mut rnote_compose::style::smooth::SmoothOptions,
+    brush: bool,
+) {
+    use egui::{Stroke, vec2};
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(32.), egui::Sense::click());
+    let v = ui.style().interact(&response);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, v.corner_radius, v.weak_bg_fill);
+    }
+    let at = |x: f32| rect.center() + vec2(x, -x * 0.52);
+    let color = v.fg_stroke.color;
+    let line = |x, y| {
+        ui.painter()
+            .line_segment([at(x), at(y)], Stroke::new(2.4, color))
+    };
+    match options.line_style {
+        LineStyle::Solid => {
+            line(-10., 10.);
+        }
+        LineStyle::Dotted => {
+            for x in [-9., -3., 3., 9.] {
+                ui.painter().circle_filled(at(x), 1.6, color);
+            }
+        }
+        _ => {
+            for x in [-10., -2., 6.] {
+                line(x, x + 4.);
+            }
+        }
+    }
+    let response = response.on_hover_text(tr("Stroke"));
+    egui::Popup::from_toggle_button_response(&response)
+        .align(egui::RectAlign::RIGHT_START)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(276.)
+        .show(|ui| {
+            ui.set_width(276.);
+            ui.strong(tr("Stroke"));
+            let dash = match options.line_style {
+                LineStyle::DashedNarrow | LineStyle::DashedWide => options.line_style,
+                _ => LineStyle::DashedEquidistant,
+            };
+            ui.columns(3, |cols| {
+                for (col, (style, label)) in cols.iter_mut().zip([
+                    (LineStyle::Solid, "Solid"),
+                    (dash, "Dashed"),
+                    (LineStyle::Dotted, "Dotted"),
+                ]) {
+                    let button = egui::Button::new(tr(label)).selected(options.line_style == style);
+                    if col
+                        .add_sized([col.available_width(), 30.], button)
+                        .clicked()
+                    {
+                        options.update_line_style(style);
+                    }
+                }
+            });
+            if brush {
+                options.update_line_cap(LineCap::Rounded);
+            }
+            let patterned = options.line_style != LineStyle::Solid;
+            if patterned {
+                let mut changed = false;
+                if !options.line_style.is_dotted() {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut options.dash_length, 0.25..=4.)
+                                .text(tr("Dash length"))
+                                .suffix("×"),
+                        )
+                        .changed();
+                }
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut options.dash_gap, 0.25..=4.)
+                            .text(tr("Spacing"))
+                            .suffix("×"),
+                    )
+                    .changed();
+                if ui.small_button(tr("Reset pattern")).clicked() {
+                    options.dash_length = 1.;
+                    options.dash_gap = 1.;
+                    if !options.line_style.is_dotted() {
+                        options.line_style = LineStyle::DashedEquidistant;
+                    }
+                    changed = true;
+                }
+                if changed {
+                    options.update_piet_stroke_style();
+                }
+            }
+            ui.add_space(4.);
+            let (preview, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 34.), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(preview, 6., ui.visuals().extreme_bg_color);
+            let mut sample = options.clone();
+            sample.stroke_width = 3.;
+            sample.update_piet_stroke_style();
+            let pattern = &sample.piet_stroke_style.dash_pattern;
+            let mut x = preview.left() + 10.;
+            let stop = preview.right() - 10.;
+            let y = preview.center().y;
+            let color = ui.visuals().text_color();
+            while x < stop {
+                let end = (x + pattern.first().copied().unwrap_or(300.) as f32).min(stop);
+                if sample.line_cap == LineCap::Rounded {
+                    ui.painter().line_segment(
+                        [egui::pos2(x, y), egui::pos2(end, y)],
+                        Stroke::new(3., color),
+                    );
+                    for tip in [x, end] {
+                        ui.painter().circle_filled(egui::pos2(tip, y), 1.5, color);
+                    }
+                } else {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x, y - 1.5), egui::pos2(end, y + 1.5)),
+                        0.,
+                        color,
+                    );
+                }
+                x = end + pattern.get(1).copied().unwrap_or(300.) as f32;
+            }
+            if brush {
+                form::combo_row(ui, &tr("Pressure Curve"), "", &mut options.pressure_curve);
+            } else if !options.line_style.is_dotted() {
+                let mut cap = options.line_cap;
+                if form::combo_row(ui, &tr("Line Cap"), "", &mut cap).changed() {
+                    options.update_line_cap(cap);
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rnote_compose::style::smooth::SmoothOptions;
+    #[test]
+    fn stroke_menu_opens_and_selects_dashes() {
+        let ctx = egui::Context::default();
+        let mut options = SmoothOptions::default();
+        let mut frame = |click: Option<egui::Pos2>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 600.),
+                )),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut button = egui::Pos2::ZERO;
+            let output = ctx.run_ui(input, |ui| {
+                button = ui.next_widget_position() + egui::vec2(16., 16.);
+                stroke_menu(ui, &mut options, true);
+            });
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (button, labels)
+        };
+        let (button, _) = frame(None);
+        frame(Some(button));
+        frame(None);
+        let (_, labels) = frame(None);
+        let dashed = labels
+            .iter()
+            .find(|(text, _)| text == &tr("Dashed"))
+            .expect("stroke popup");
+        frame(Some(dashed.1));
+        let (_, labels) = frame(None);
+        assert!(labels.iter().any(|(text, _)| text == &tr("Spacing")));
+        assert_eq!(options.line_style, LineStyle::DashedEquidistant);
+    }
+}
+
+fn highlight_toggle(ui: &mut Ui, merge: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(32.), egui::Sense::click());
+    if response.clicked() {
+        *merge = !*merge;
+    }
+    let v = ui.style().interact_selectable(&response, *merge);
+    if response.hovered() || *merge {
+        ui.painter()
+            .rect_filled(rect, v.corner_radius, v.weak_bg_fill);
+    }
+    let color = v.fg_stroke.color;
+    for x in [-4., 4.] {
+        ui.painter().circle_filled(
+            rect.center() + egui::vec2(x, 0.),
+            7.,
+            if *merge {
+                color
+            } else {
+                color.gamma_multiply(0.52)
+            },
+        );
+    }
+    response.on_hover_text(if *merge {
+        tr("Merged highlights · click to stack opacity")
+    } else {
+        tr("Stacking highlights · click to merge opacity")
+    });
+}
+
 fn brush_page(ui: &mut Ui, config: &mut BrushConfig, width: &mut StrokeWidthPicker) {
     choice::segmented(ui, &mut config.style);
+    match config.style {
+        BrushStyle::Solid => stroke_menu(ui, &mut config.solid_options, true),
+        BrushStyle::Marker => highlight_toggle(ui, &mut config.marker_options.merge_highlights),
+        BrushStyle::Textured => {}
+    }
     form::popup_button(ui, "settings-symbolic", &tr("Brush Configuration"), |ui| {
         form::group(ui, &tr("Path Modelling"), |ui| {
             ui.columns(PenPathBuilderType::ALL.len(), |cols| {
@@ -105,14 +335,30 @@ fn brush_page(ui: &mut Ui, config: &mut BrushConfig, width: &mut StrokeWidthPick
                 &mut config.scribble_to_erase,
             );
         });
-        form::group(ui, &tr("Solid Style"), |ui| {
-            form::combo_row(
-                ui,
-                &tr("Pressure Curve"),
-                &tr("Choose a pressure curve"),
-                &mut config.solid_options.pressure_curve,
-            );
-        });
+        if config.style == BrushStyle::Marker {
+            form::group(ui, &tr("Highlighter"), |ui| {
+                form::switch_row(
+                    ui,
+                    &tr("Merge highlights"),
+                    &tr("Keep one opacity for matching colors and opacity levels"),
+                    &mut config.marker_options.merge_highlights,
+                );
+                let mut opacity = config.marker_opacity * 100.;
+                if form::spin_row(
+                    ui,
+                    &tr("Opacity (%)"),
+                    &tr("100% for an opaque marker"),
+                    &mut opacity,
+                    1.0..=100.0,
+                    1.,
+                    0,
+                )
+                .changed()
+                {
+                    config.marker_opacity = opacity / 100.;
+                }
+            });
+        }
         form::group(ui, &tr("Textured Style"), |ui| {
             form::spin_row(
                 ui,
@@ -136,7 +382,10 @@ fn brush_page(ui: &mut Ui, config: &mut BrushConfig, width: &mut StrokeWidthPick
         BrushStyle::Solid => &mut config.solid_options.stroke_width,
         BrushStyle::Textured => &mut config.textured_options.stroke_width,
     };
-    width.show(ui, stroke_width);
+    if width.show(ui, stroke_width).changed() {
+        config.solid_options.update_piet_stroke_style();
+        config.marker_options.update_piet_stroke_style();
+    }
 }
 
 fn shaper_page(ui: &mut Ui, config: &mut ShaperConfig, width: &mut StrokeWidthPicker) {
@@ -147,6 +396,9 @@ fn shaper_page(ui: &mut Ui, config: &mut ShaperConfig, width: &mut StrokeWidthPi
         |ui, value| iconpicker::grouped_icon_picker(ui, value, &shape_builder_groups()),
     );
     choice::segmented(ui, &mut config.style);
+    if config.style == ShaperStyle::Smooth {
+        stroke_menu(ui, &mut config.smooth_options, false);
+    }
     form::popup_button(ui, "settings-symbolic", &tr("Shape Configuration"), |ui| {
         form::group(ui, &tr("Highlighting"), |ui| {
             form::switch_row(
@@ -171,26 +423,10 @@ fn shaper_page(ui: &mut Ui, config: &mut ShaperConfig, width: &mut StrokeWidthPi
             }
         });
         match config.style {
-            ShaperStyle::Smooth => form::group(ui, &tr("Smooth Style"), |ui| {
-                let options = &mut config.smooth_options;
-                let mut line_cap = options.line_cap;
-                if form::combo_row(ui, &tr("Line Cap"), &tr("Choose a line cap"), &mut line_cap)
-                    .changed()
-                {
-                    options.update_line_cap(line_cap);
-                }
-                let mut line_style = options.line_style;
-                if form::combo_row(
-                    ui,
-                    &tr("Line Style"),
-                    &tr("Choose a line style"),
-                    &mut line_style,
-                )
-                .changed()
-                {
-                    options.update_line_style(line_style);
-                }
-            }),
+            ShaperStyle::Smooth => {}
+            ShaperStyle::Textured => {
+                ui.label(tr("Pencil outlines use the textured brush settings."));
+            }
             ShaperStyle::Rough => form::group(ui, &tr("Rough Style"), |ui| {
                 let options = &mut config.rough_options;
                 form::combo_row(
@@ -240,7 +476,7 @@ fn shaper_page(ui: &mut Ui, config: &mut ShaperConfig, width: &mut StrokeWidthPi
         });
     });
     let stroke_width = match config.style {
-        ShaperStyle::Smooth => &mut config.smooth_options.stroke_width,
+        ShaperStyle::Smooth | ShaperStyle::Textured => &mut config.smooth_options.stroke_width,
         ShaperStyle::Rough => &mut config.rough_options.stroke_width,
     };
     if width.show(ui, stroke_width).changed() && config.style == ShaperStyle::Smooth {
@@ -281,6 +517,13 @@ fn typewriter_page(ui: &mut Ui, config: &mut TypewriterConfig, actions: &mut Vec
     if font != (style.font_family.clone(), style.font_size) {
         actions.push(Action::TextApplyFont);
     }
+    action_button(
+        ui,
+        "selection-formula-symbolic",
+        &tr("Insert LaTeX Formula"),
+        Action::TextInsertFormula,
+        actions,
+    );
     form::popup_button(
         ui,
         "emojichooser-symbolic",

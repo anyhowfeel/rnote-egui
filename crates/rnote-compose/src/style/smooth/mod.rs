@@ -249,122 +249,149 @@ impl Composer<SmoothOptions> for PenPath {
             return;
         };
 
+        cx.fill(self.ink_outline(options), &Into::<piet::Color>::into(color));
+    }
+}
+
+impl PenPath {
+    /// Use the same sampled curve and pressure interpolation for every pen pattern.
+    pub fn ink_outline(&self, options: &SmoothOptions) -> kurbo::BezPath {
+        let mut offset = options.piet_stroke_style.dash_offset;
         let mut full_path = kurbo::BezPath::new();
         let mut single_pos = true;
         let mut prev = self.start;
-
-        cx.save().unwrap();
-
-        for seg in self.segments.iter() {
-            if seg.end().pos == self.start.pos {
-                continue;
-            } else {
+        let width = |pressure| options.pressure_curve.apply(options.stroke_width, pressure);
+        for seg in &self.segments {
+            let end = seg.end();
+            if end.pos != prev.pos {
                 single_pos = false;
+                with_lines(prev.pos, seg, |lines| {
+                    full_path.extend(patterned_lines(
+                        &mut offset,
+                        lines,
+                        width(prev.pressure),
+                        width(end.pressure),
+                        options,
+                    ));
+                });
             }
-
-            let bez_path = {
-                match seg {
-                    Segment::LineTo { end } => {
-                        let (width_start, width_end) = (
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, prev.pressure),
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, end.pressure),
-                        );
-
-                        let bez_path = compose_lines_variable_width(
-                            &[Line {
-                                start: prev.pos,
-                                end: end.pos,
-                            }],
-                            width_start,
-                            width_end,
-                            options,
-                        );
-
-                        prev = *end;
-                        bez_path
-                    }
-                    Segment::QuadBezTo { cp, end } => {
-                        let (width_start, width_end) = (
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, prev.pressure),
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, end.pressure),
-                        );
-
-                        let quadbez = QuadraticBezier {
-                            start: prev.pos,
-                            cp: *cp,
-                            end: end.pos,
-                        };
-                        let n_splits = penpath::no_subsegments_for_segment_len(
-                            quadbez.outline_path().perimeter(0.25),
-                        )
-                        .max(2);
-                        let lines = quadbez.approx_with_lines(n_splits);
-                        let bez_path =
-                            compose_lines_variable_width(&lines, width_start, width_end, options);
-
-                        prev = *end;
-                        bez_path
-                    }
-                    Segment::CubBezTo { cp1, cp2, end } => {
-                        let (width_start, width_end) = (
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, prev.pressure),
-                            options
-                                .pressure_curve
-                                .apply(options.stroke_width, end.pressure),
-                        );
-
-                        let cubbez = CubicBezier {
-                            start: prev.pos,
-                            cp1: *cp1,
-                            cp2: *cp2,
-                            end: end.pos,
-                        };
-                        let n_splits = penpath::no_subsegments_for_segment_len(
-                            cubbez.outline_path().perimeter(0.25),
-                        )
-                        .max(2);
-                        let lines = cubbez.approx_with_lines(n_splits);
-                        let bez_path =
-                            compose_lines_variable_width(&lines, width_start, width_end, options);
-
-                        prev = *end;
-                        bez_path
-                    }
-                }
-            };
-
-            // Outlines for debugging
-            //let stroke_brush = cx.solid_brush(piet::Color::RED);
-            //cx.stroke(bez_path.clone(), &stroke_brush, 0.2);
-
-            full_path.extend(bez_path);
+            prev = end;
         }
-
-        cx.fill(full_path, &Into::<piet::Color>::into(color));
-
-        // Single element/position strokes need special treatment to be rendered
         if single_pos {
-            let start_width = options
-                .pressure_curve
-                .apply(options.stroke_width, self.start.pressure);
-            cx.fill(
-                kurbo::Circle::new(self.start.pos.to_kurbo_point(), start_width * 0.5),
-                &Into::<piet::Color>::into(color),
-            );
+            let radius = width(self.start.pressure) * 0.5;
+            // Keep the winding consistent with the filled stroke outlines.
+            return kurbo::Circle::new(self.start.pos.to_kurbo_point(), radius)
+                .to_path(0.01)
+                .reverse_subpaths();
         }
-
-        cx.restore().unwrap();
+        full_path
     }
+
+    /// Distance used by live stroke fragments, measured on the same curve as the final ink.
+    pub fn ink_length(&self, range: std::ops::Range<usize>) -> f64 {
+        let mut prev = if range.start == 0 {
+            self.start
+        } else {
+            self.segments[range.start - 1].end()
+        };
+        let mut total = 0.;
+        for seg in &self.segments[range] {
+            if seg.end().pos != prev.pos {
+                with_lines(prev.pos, seg, |lines| {
+                    for line in lines {
+                        total += (line.end - line.start).length();
+                    }
+                });
+            }
+            prev = seg.end();
+        }
+        total
+    }
+}
+
+fn with_lines(start: p2d::math::Vector2, seg: &Segment, visit: impl FnOnce(&[Line])) {
+    let splits =
+        |path: kurbo::BezPath| penpath::no_subsegments_for_segment_len(path.perimeter(0.25)).max(2);
+    match *seg {
+        Segment::LineTo { end } => visit(&[Line {
+            start,
+            end: end.pos,
+        }]),
+        Segment::QuadBezTo { cp, end } => {
+            let curve = QuadraticBezier {
+                start,
+                cp,
+                end: end.pos,
+            };
+            visit(&curve.approx_with_lines(splits(curve.outline_path())));
+        }
+        Segment::CubBezTo { cp1, cp2, end } => {
+            let curve = CubicBezier {
+                start,
+                cp1,
+                cp2,
+                end: end.pos,
+            };
+            visit(&curve.approx_with_lines(splits(curve.outline_path())));
+        }
+    }
+}
+
+// Split by distance along the curve, never at input event boundaries. Only painted
+// intervals produce geometry, with the same round caps as continuous ink.
+fn patterned_lines(
+    offset: &mut f64,
+    lines: &[Line],
+    start: f64,
+    end: f64,
+    options: &SmoothOptions,
+) -> kurbo::BezPath {
+    let pattern = &options.piet_stroke_style.dash_pattern;
+    if options.line_style == LineStyle::Solid || pattern.len() != 2 {
+        return compose_lines_variable_width(lines, start, end, options);
+    }
+    let period = pattern[0] + pattern[1];
+    let mut ink = kurbo::BezPath::new();
+    if !period.is_finite() || period < 0.001 {
+        return ink;
+    }
+    for (i, line) in lines.iter().enumerate() {
+        let delta = line.end - line.start;
+        let length = delta.length();
+        if length <= 0. || !length.is_finite() {
+            continue;
+        }
+        let width = |t: f64| start + (end - start) * (i as f64 + t) / lines.len() as f64;
+        let phase = offset.rem_euclid(period);
+        let mut from = if phase < pattern[0] {
+            -phase
+        } else {
+            period - phase
+        };
+        // Bound work for extreme coordinates in imported documents.
+        for _ in 0..100_000 {
+            if from >= length {
+                break;
+            }
+            let a = from.max(0.) / length;
+            let b = ((from + pattern[0]) / length).min(1.);
+            if b > a {
+                let piece = Line {
+                    start: line.start + delta * a,
+                    end: line.start + delta * b,
+                };
+                ink.extend(compose_lines_variable_width(
+                    &[piece],
+                    width(a),
+                    width(b),
+                    options,
+                ));
+            }
+            from += period;
+        }
+        *offset += length;
+    }
+    ink
 }
 
 impl Composer<SmoothOptions> for crate::Shape {

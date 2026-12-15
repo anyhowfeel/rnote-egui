@@ -106,6 +106,7 @@ pub struct BrushConfig {
     pub style: BrushStyle,
     #[serde(rename = "marker_options")]
     pub marker_options: MarkerOptions,
+    pub marker_opacity: f64,
     #[serde(rename = "solid_options")]
     pub solid_options: SolidOptions,
     #[serde(rename = "textured_options")]
@@ -127,6 +128,7 @@ impl Default for BrushConfig {
             builder_type: PenPathBuilderType::default(),
             style: BrushStyle::default(),
             marker_options: MarkerOptions::default(),
+            marker_opacity: 0.4,
             solid_options: SolidOptions::default(),
             textured_options: TexturedOptions::default(),
             shape_recognition: true,
@@ -142,7 +144,7 @@ impl BrushConfig {
 
     pub(crate) fn layer_for_current_options(&self) -> StrokeLayer {
         match &self.style {
-            BrushStyle::Marker => StrokeLayer::Highlighter,
+            BrushStyle::Marker => StrokeLayer::UserLayer(0),
             BrushStyle::Solid | BrushStyle::Textured => StrokeLayer::UserLayer(0),
         }
     }
@@ -156,12 +158,16 @@ impl BrushConfig {
     pub(crate) fn style_for_current_options(&self) -> Style {
         match &self.style {
             BrushStyle::Marker => {
-                let MarkerOptions(options) = self.marker_options.clone();
+                let MarkerOptions(mut options) = self.marker_options.clone();
+                if let Some(color) = &mut options.stroke_color {
+                    color.a *= self.marker_opacity.clamp(0.01, 1.);
+                }
 
                 Style::Smooth(options)
             }
             BrushStyle::Solid => {
-                let SolidOptions(options) = self.solid_options.clone();
+                let SolidOptions(mut options) = self.solid_options.clone();
+                options.update_line_cap(rnote_compose::style::smooth::LineCap::Rounded);
 
                 Style::Smooth(options)
             }

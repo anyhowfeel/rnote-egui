@@ -25,6 +25,8 @@ pub enum ShaperStyle {
     Smooth = 0,
     #[serde(rename = "rough")]
     Rough,
+    #[serde(rename = "textured")]
+    Textured,
 }
 
 impl Default for ShaperStyle {
@@ -54,6 +56,7 @@ pub struct ShaperConfig {
     pub smooth_options: SmoothOptions,
     #[serde(rename = "rough_options")]
     pub rough_options: RoughOptions,
+    pub pencil: rnote_compose::style::textured::TexturedOptions,
     #[serde(rename = "highlight_mode")]
     pub highlight_mode: bool,
     #[serde(
@@ -77,6 +80,7 @@ impl Default for ShaperConfig {
             style: ShaperStyle::default(),
             smooth_options: SmoothOptions::default(),
             rough_options: RoughOptions::default(),
+            pencil: Default::default(),
             highlight_mode: false,
             highlight_opacity: 0.45,
             constraints,
@@ -92,10 +96,18 @@ impl ShaperConfig {
     pub(crate) fn new_style_seeds(&mut self) {
         let seed = Some(rand_pcg::Pcg64::from_rng(&mut rand::rng()).random());
         self.rough_options.seed = seed;
+        self.pencil.seed = seed;
     }
 
     pub(crate) fn gen_style_for_current_options(&self) -> Style {
         match &self.style {
+            ShaperStyle::Textured => {
+                let mut pencil = self.pencil.clone();
+                pencil.stroke_width = self.smooth_options.stroke_width;
+                pencil.stroke_color = self.smooth_options.stroke_color;
+                pencil.pressure_curve = rnote_compose::style::PressureCurve::Const;
+                Style::Textured(pencil)
+            }
             ShaperStyle::Smooth => {
                 let mut options = self.smooth_options.clone();
                 if self.highlight_mode {

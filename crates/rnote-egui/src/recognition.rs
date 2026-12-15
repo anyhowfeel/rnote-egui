@@ -15,7 +15,8 @@
 //! written. The text is empty once enough was written.
 
 use crate::document::DocumentId;
-use crate::panels::settings::{Language, RecognizerSettings};
+use crate::models::{self, ModelId, Status};
+use crate::panels::settings::{Device, Language, RecognizerSettings};
 use crate::widgets::i18n::tr;
 use crate::widgets::icons;
 use anyhow::{Context as _, bail};
@@ -30,6 +31,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{LazyLock, Mutex};
 
 const PREVIEW_FONT_SIZE: f64 = 28.0;
 const DIALOG_WIDTH: f32 = 420.0;
@@ -108,9 +110,13 @@ struct RecognizerProcess {
 }
 
 impl RecognizerProcess {
-    fn start(program: &Path) -> anyhow::Result<Self> {
+    fn start(program: &Path, device: Device) -> anyhow::Result<Self> {
         let mut command = Command::new(program);
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.env("RNOTE_DEVICE", device.name());
+        if let Some(models) = crate::models::root() {
+            command.env("RNOTE_MODELS", models);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -157,20 +163,29 @@ pub type Answer = Result<Reply, String>;
 
 struct Job {
     program: PathBuf,
+    device: Device,
+    model: ModelId,
     request: Request,
     answer: Sender<Answer>,
 }
 
 /// Keeps the recognizer processes running between requests, as loading their models takes a while.
 fn serve(jobs: Receiver<Job>, ctx: egui::Context) {
-    let mut processes: HashMap<PathBuf, RecognizerProcess> = HashMap::new();
+    let mut processes: HashMap<(PathBuf, Device), RecognizerProcess> = HashMap::new();
     for job in jobs {
+        let key = (job.program.clone(), job.device);
         let response = processes
-            .remove(&job.program)
-            .map_or_else(|| RecognizerProcess::start(&job.program), Ok)
+            .remove(&key)
+            .map_or_else(
+                || {
+                    models::fetch_if_missing(job.model)?;
+                    RecognizerProcess::start(&job.program, job.device)
+                },
+                Ok,
+            )
             .and_then(|mut running| {
                 let response = running.recognize(&serde_json::to_string(&job.request)?)?;
-                processes.insert(job.program.clone(), running);
+                processes.insert(key.clone(), running);
                 Ok(response)
             });
         let answer = match response {
@@ -200,11 +215,22 @@ pub enum Source {
     Writing(Ink),
     /// An existing formula which is being edited.
     Formula(SelectedFormula),
+    /// A formula which is typed from scratch.
+    NewFormula,
 }
 
 impl Source {
     fn is_latex(&self) -> bool {
         !matches!(self, Self::Writing(_))
+    }
+
+    /// The model its recognizer needs.
+    fn model(&self) -> ModelId {
+        if self.is_latex() {
+            ModelId::Formula
+        } else {
+            ModelId::Text
+        }
     }
 
     fn title(&self) -> String {
@@ -219,8 +245,29 @@ impl Source {
         match self {
             Self::Math(_) | Self::Writing(_) => tr("Replace Handwriting"),
             Self::Formula(_) => tr("Update Formula"),
+            Self::NewFormula => tr("Insert Formula"),
         }
     }
+}
+
+/// Recognizers write the brackets of a matrix as plain characters, which do not grow with it.
+fn stretch_brackets(mut latex: String) -> String {
+    for (open, close, environment) in [
+        ("[", "]", "bmatrix"),
+        ("(", ")", "pmatrix"),
+        (r"\{", r"\}", "Bmatrix"),
+        ("|", "|", "vmatrix"),
+    ] {
+        let before = format!(r"{open}\begin{{matrix}}");
+        let after = format!(r"\end{{matrix}}{close}");
+        // Left alone if the two sides do not pair up, which would break the formula.
+        if latex.matches(&before).count() == latex.matches(&after).count() {
+            latex = latex
+                .replace(&before, &format!(r"\begin{{{environment}}}"))
+                .replace(&after, &format!(r"\end{{{environment}}}"));
+        }
+    }
+    latex
 }
 
 enum State {
@@ -292,16 +339,16 @@ impl Draft {
     /// it.
     fn show(&mut self, ui: &mut Ui, source: &Source) -> bool {
         let latex = source.is_latex();
-        let valid = if latex {
-            self.show_preview(ui)
-        } else {
-            !self.text.trim().is_empty()
-        };
+        let valid =
+            if latex { self.show_preview(ui) } else { true } && !self.text.trim().is_empty();
         let mut edit = egui::TextEdit::multiline(&mut self.text).desired_width(DIALOG_WIDTH);
         if latex {
             edit = edit.code_editor();
         }
-        ui.add(edit);
+        let edit = ui.add(edit);
+        if matches!(source, Source::NewFormula) && self.text.is_empty() {
+            edit.request_focus();
+        }
         ui.horizontal(|ui| {
             let accepted = ui
                 .add_enabled(valid, egui::Button::new(source.accept_label()))
@@ -347,7 +394,7 @@ impl Recognition {
             return;
         };
         let request = Request::new(ink, &recognizer.languages, None);
-        let answer = self.send(ctx, &recognizer.program, request);
+        let answer = self.send(ctx, recognizer, source.model(), request);
         self.current = Some(Conversion {
             document,
             source,
@@ -365,7 +412,7 @@ impl Recognition {
     ) {
         // Nothing waits for the answer
         let request = Request::new(ink, &recognizer.languages, Some(text.to_owned()));
-        drop(self.send(ctx, &recognizer.program, request));
+        drop(self.send(ctx, recognizer, ModelId::Text, request));
     }
 
     /// Which text to have written next, to teach the program the hand.
@@ -384,7 +431,7 @@ impl Recognition {
             target: Some(target),
             ..Request::default()
         };
-        self.send(ctx, &recognizer.program, request)
+        self.send(ctx, recognizer, ModelId::Text, request)
     }
 
     /// Teaches the program handwriting which was written for a known text.
@@ -410,10 +457,16 @@ impl Recognition {
             languages: recognizer.languages.clone(),
             ..Request::default()
         };
-        drop(self.send(ctx, &recognizer.program, request));
+        drop(self.send(ctx, recognizer, ModelId::Text, request));
     }
 
-    fn send(&mut self, ctx: &egui::Context, program: &Path, request: Request) -> Receiver<Answer> {
+    fn send(
+        &mut self,
+        ctx: &egui::Context,
+        recognizer: &RecognizerSettings,
+        model: ModelId,
+        request: Request,
+    ) -> Receiver<Answer> {
         let jobs = self.jobs.get_or_insert_with(|| {
             let (sender, receiver) = mpsc::channel();
             let ctx = ctx.clone();
@@ -422,7 +475,9 @@ impl Recognition {
         });
         let (sender, receiver) = mpsc::channel();
         let job = Job {
-            program: program.to_owned(),
+            program: recognizer.program.clone(),
+            device: recognizer.device,
+            model,
             request,
             answer: sender,
         };
@@ -442,6 +497,15 @@ impl Recognition {
         });
     }
 
+    /// Opens an empty editor for LaTeX, which needs no recognizer either.
+    pub fn create(&mut self, document: DocumentId) {
+        self.current = Some(Conversion {
+            document,
+            source: Source::NewFormula,
+            state: State::Recognized(Draft::new(String::new())),
+        });
+    }
+
     pub fn is_open(&self) -> bool {
         self.current.is_some()
     }
@@ -456,7 +520,14 @@ impl Recognition {
         let conversion = self.current.as_mut()?;
         if let State::Waiting(receiver) = &conversion.state {
             match receiver.try_recv() {
-                Ok(Ok(reply)) => conversion.state = State::Recognized(Draft::new(reply.text)),
+                Ok(Ok(reply)) => {
+                    let text = if conversion.source.is_latex() {
+                        stretch_brackets(reply.text)
+                    } else {
+                        reply.text
+                    };
+                    conversion.state = State::Recognized(Draft::new(text));
+                }
                 Ok(Err(error)) => conversion.state = State::Failed(error),
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -479,7 +550,10 @@ impl Recognition {
             State::Waiting(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(tr("Recognizing…"));
+                    ui.label(match conversion.source.model().status() {
+                        Status::Downloading => tr("Downloading the model…"),
+                        _ => tr("Recognizing…"),
+                    });
                 });
             }
             State::Recognized(draft) => insert = draft.show(ui, &conversion.source),
@@ -507,6 +581,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn brackets_around_a_matrix_stretch() {
+        assert_eq!(
+            stretch_brackets(r"x=[\begin{matrix}1\end{matrix}]".to_owned()),
+            r"x=\begin{bmatrix}1\end{bmatrix}"
+        );
+        let unpaired = r"[\begin{matrix}1\end{matrix})";
+        assert_eq!(stretch_brackets(unpaired.to_owned()), unpaired);
+    }
+
+    #[test]
     fn requests_and_responses_have_the_documented_form() {
         let request = Request {
             strokes: vec![vec![[1.0, 2.0]]],
@@ -528,4 +612,43 @@ mod tests {
         let failure: Response = serde_json::from_str(r#"{"error":"no ink"}"#).unwrap();
         assert_eq!(failure.error.as_deref(), Some("no ink"));
     }
+}
+
+/// What each recognizer program can run on, found by asking the program once.
+static DEVICES: LazyLock<Mutex<HashMap<PathBuf, Vec<Device>>>> = LazyLock::new(Mutex::default);
+
+/// The devices a recognizer program can use, once it has told, which it is asked for in the
+/// background the first time.
+pub fn devices(program: &Path, ctx: &egui::Context) -> Option<Vec<Device>> {
+    let mut known = DEVICES.lock().ok()?;
+    if let Some(devices) = known.get(program) {
+        return Some(devices.clone());
+    }
+    // An empty entry stands for the question being asked, so that it is asked only once.
+    known.insert(program.to_owned(), Vec::new());
+    let (program, ctx) = (program.to_owned(), ctx.clone());
+    std::thread::spawn(move || {
+        let names = ask_devices(&program).unwrap_or_else(|e| {
+            tracing::warn!("asking {} for its devices failed: {e:#}", program.display());
+            Vec::new()
+        });
+        let mut devices = vec![Device::Auto];
+        devices.extend(names.iter().filter_map(|name| Device::from_name(name)));
+        if let Ok(mut known) = DEVICES.lock() {
+            known.insert(program, devices);
+        }
+        ctx.request_repaint();
+    });
+    None
+}
+
+fn ask_devices(program: &Path) -> anyhow::Result<Vec<String>> {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.arg("devices").output()?;
+    Ok(serde_json::from_slice(&output.stdout)?)
 }

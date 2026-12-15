@@ -148,11 +148,25 @@ impl StrokeContent {
             svg_data: String::new(),
             bounds,
         };
+        let mut merged = Vec::new();
         for stroke in strokes {
+            if super::highlights::merged(&stroke.stroke) {
+                merged.push(stroke.stroke.clone());
+                continue;
+            }
             svg.merge([Self::gen_layered_stroke_svg(
                 stroke,
                 image_bounds,
                 optimize_printing,
+            )?]);
+        }
+        if !merged.is_empty() {
+            svg.merge([Svg::gen_with_piet(
+                |cx| {
+                    super::highlights::draw(cx, &merged);
+                    Ok(())
+                },
+                bounds,
             )?]);
         }
         let mut clipped = svg.clipped(clip_bounds)?;

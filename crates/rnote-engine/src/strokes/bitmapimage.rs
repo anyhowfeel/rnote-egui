@@ -101,7 +101,7 @@ impl Transformable for BitmapImage {
 
 impl BitmapImage {
     /// Largest PDF page, in pixels, rasterized on import.
-    const MAX_PDF_PAGE_PIXELS: f64 = (1u64 << 26) as f64;
+    pub(crate) const MAX_PDF_PAGE_PIXELS: f64 = (1u64 << 26) as f64;
 
     pub fn from_image_bytes(
         bytes: &[u8],

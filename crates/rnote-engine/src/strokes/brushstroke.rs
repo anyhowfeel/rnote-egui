@@ -25,6 +25,9 @@ pub struct BrushStroke {
     // since the path can have many hitboxes, we store them here and update them when the stroke geometry changes
     #[serde(skip)]
     hitboxes: Vec<Aabb>,
+    /// Segment index and distance before the latest batch, then total distance.
+    #[serde(skip)]
+    dash_progress: Option<(usize, f64, f64)>,
 }
 
 impl Content for BrushStroke {
@@ -60,7 +63,12 @@ impl Content for BrushStroke {
         let stroke_opacity_condition = self.style.stroke_color().is_some_and(|color| color.a < 1.0);
 
         // if these conditions evaluate true the stroke is rendered as a single image
-        let images = if image_size_condition || stroke_width_condition || stroke_opacity_condition {
+        let patterned = matches!(&self.style, Style::Smooth(o) if o.line_style != rnote_compose::style::smooth::LineStyle::Solid);
+        let images = if patterned
+            || image_size_condition
+            || stroke_width_condition
+            || stroke_opacity_condition
+        {
             // generate a single image when bounds are smaller than threshold
             match &self.style {
                 Style::Smooth(options) => {
@@ -202,6 +210,7 @@ impl Content for BrushStroke {
     }
 
     fn update_geometry(&mut self) {
+        self.dash_progress = None;
         self.hitboxes = self.gen_hitboxes_int();
     }
 }
@@ -271,6 +280,7 @@ impl BrushStroke {
             path,
             style,
             hitboxes: vec![],
+            dash_progress: None,
         };
         new_brushstroke.update_geometry();
 
@@ -278,11 +288,31 @@ impl BrushStroke {
     }
 
     pub fn push_segment(&mut self, segment: Segment) {
-        self.path.segments.push(segment);
+        self.extend_w_segments([segment]);
     }
 
     pub fn extend_w_segments(&mut self, segments: impl IntoIterator<Item = Segment>) {
+        let start = self.path.segments.len();
         self.path.extend(segments);
+        if matches!(&self.style,Style::Smooth(o) if !o.piet_stroke_style.dash_pattern.is_empty()) {
+            let before = self
+                .dash_progress
+                .map(|(_, _, d)| d)
+                .unwrap_or_else(|| self.path.ink_length(0..start));
+            self.dash_progress = Some((
+                start,
+                before,
+                before + self.path.ink_length(start..self.path.segments.len()),
+            ));
+        }
+    }
+
+    pub(crate) fn needs_single_fill(style: &Style) -> bool {
+        matches!(style, Style::Smooth(options) if options.merge_highlights || options.stroke_color.is_some_and(|color|color.a<1.))
+    }
+
+    pub(crate) fn dash_distance(&self) -> f64 {
+        self.dash_progress.map_or(0., |(_, _, total)| total)
     }
 
     /// Replace the current path with the given new one. the new path must not be empty.
@@ -325,9 +355,18 @@ impl BrushStroke {
                         .copied(),
                 );
 
+                let mut phased = options.clone();
+                if !options.piet_stroke_style.dash_pattern.is_empty() {
+                    let start = path_len.saturating_sub(n_last_segments);
+                    phased.piet_stroke_style.dash_offset = self
+                        .dash_progress
+                        .filter(|(i, _, _)| *i == start)
+                        .map(|(_, before, _)| before)
+                        .unwrap_or_else(|| self.path.ink_length(0..start));
+                }
                 let image = Image::gen_with_piet(
                     |piet_cx| {
-                        range_path.draw_composed(piet_cx, options);
+                        range_path.draw_composed(piet_cx, &phased);
                         Ok(())
                     },
                     range_path.composed_bounds(options),

@@ -86,6 +86,11 @@ impl ColorPicker {
         response
     }
 
+    pub fn sync_active_swatch(&mut self, mut stroke: Color32, mut fill: Color32) {
+        let current = *self.active_color(&mut stroke, &mut fill);
+        self.active_setter = self.setters.iter().position(|color| *color == current);
+    }
+
     fn active_color<'c>(&self, stroke: &'c mut Color32, fill: &'c mut Color32) -> &'c mut Color32 {
         match self.active_pad {
             Pad::Stroke => stroke,

@@ -114,8 +114,20 @@ impl Camera {
         );
 
         self.offset = Vector2::new(
-            offset.x.clamp(mins.x, offset_maxs.x),
-            offset.y.clamp(mins.y, offset_maxs.y),
+            if doc.config.layout == Layout::FixedSize
+                && doc.width * self.total_zoom() <= self.size.x
+            {
+                (doc.x + doc.width * 0.5) * self.total_zoom() - self.size.x * 0.5
+            } else {
+                offset.x.clamp(mins.x, offset_maxs.x)
+            },
+            if doc.config.layout == Layout::FixedSize
+                && doc.height * self.total_zoom() <= self.size.y
+            {
+                (doc.y + doc.height * 0.5) * self.total_zoom() - self.size.y * 0.5
+            } else {
+                offset.y.clamp(mins.y, offset_maxs.y)
+            },
         );
 
         widget_flags.view_modified = true;
@@ -199,7 +211,12 @@ impl Camera {
     /// First zoom temporarily and then permanently after a timeout.
     ///
     /// Repeated calls to this function reset the timeout.
-    pub(crate) fn zoom_w_timeout(&mut self, zoom: f64, tasks_tx: EngineTaskSender) -> WidgetFlags {
+    pub(crate) fn zoom_w_timeout(
+        &mut self,
+        zoom: f64,
+        tasks_tx: EngineTaskSender,
+        layout: Layout,
+    ) -> WidgetFlags {
         let old_zoom = self.zoom();
         let mut reinstall_zoom_task = false;
 
@@ -226,7 +243,12 @@ impl Camera {
         }
 
         if reinstall_zoom_task {
-            self.zoom_task_handle = Some(OneOffTaskHandle::new(zoom_task, Self::ZOOM_TIMEOUT));
+            let timeout = if layout == Layout::FixedSize {
+                Duration::from_millis(120)
+            } else {
+                Self::ZOOM_TIMEOUT
+            };
+            self.zoom_task_handle = Some(OneOffTaskHandle::new(zoom_task, timeout));
         }
 
         widget_flags
@@ -361,6 +383,23 @@ impl Camera {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn fixed_page_centers_only_on_axes_that_fit() {
+        let mut doc = Document::default();
+        doc.config.layout = Layout::FixedSize;
+        doc.width = 600.;
+        doc.height = 3000.;
+        let mut camera = Camera::default().with_size(Vector2::new(1600., 900.));
+        let _ = camera.set_offset(Vector2::new(10., 400.), &doc);
+        assert_eq!(camera.offset(), Vector2::new(-500., 400.));
+        let _ = camera.zoom_to(3.);
+        let _ = camera.set_offset(Vector2::new(100., 400.), &doc);
+        assert_eq!(camera.offset(), Vector2::new(100., 400.));
+        doc.height = 200.;
+        let _ = camera.set_offset(Vector2::ZERO, &doc);
+        assert_eq!(camera.offset().y, -150.);
+    }
 
     #[test]
     fn transform_vec() {

@@ -79,6 +79,10 @@ impl ChronoComponent {
 
 /// Systems that are related to their chronological ordering.
 impl StrokeStore {
+    pub(crate) fn layer(&self, key: StrokeKey) -> Option<StrokeLayer> {
+        self.chrono_components.get(key).map(|c| c.layer)
+    }
+
     pub(crate) fn update_chrono_to_last(&mut self, key: StrokeKey) {
         if let Some(chrono_comp) = Arc::make_mut(&mut self.chrono_components).get_mut(key) {
             self.chrono_counter += 1;
@@ -105,7 +109,7 @@ impl StrokeStore {
         keys
     }
 
-    pub(super) fn sort_keys_chrono(&self, keys: &mut [StrokeKey]) {
+    pub(crate) fn sort_keys_chrono(&self, keys: &mut [StrokeKey]) {
         let chrono_components = &self.chrono_components;
         keys.par_sort_unstable_by(|&first, &second| {
             if let Some(first_chrono) = chrono_components.get(first)

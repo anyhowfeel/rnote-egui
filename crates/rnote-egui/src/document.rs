@@ -13,6 +13,7 @@ pub use crate::panels::actions::DocumentId;
 
 /// One open tab: a canvas showing either an engine document or the renderer demo.
 pub struct Document {
+    pub shared: Option<crate::workspace::Link>,
     id: DocumentId,
     pub path: Option<PathBuf>,
     content: Content,
@@ -53,6 +54,7 @@ impl Document {
         Self {
             id: DocumentId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             path,
+            shared: None,
             content,
             pen_router: PenRouter::default(),
         }
@@ -92,6 +94,11 @@ impl Document {
 
     /// The file stem, as shown in the header bar and the tab.
     pub fn name(&self) -> String {
+        if self.path.is_none()
+            && let Some(link) = &self.shared
+        {
+            return link.name().to_owned();
+        }
         self.path
             .as_deref()
             .and_then(Path::file_stem)
@@ -102,6 +109,11 @@ impl Document {
 
     /// The containing folder, or that the document was never saved.
     pub fn location(&self) -> String {
+        if self.path.is_none()
+            && let Some(link) = &self.shared
+        {
+            return link.location();
+        }
         self.path
             .as_deref()
             .and_then(Path::parent)

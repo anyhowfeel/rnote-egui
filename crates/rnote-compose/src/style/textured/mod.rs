@@ -10,27 +10,41 @@ pub use texturedoptions::TexturedOptions;
 use super::Composer;
 use crate::PenPath;
 use crate::ext::Vector2Ext;
-use crate::penpath::Segment;
+use crate::shapes::{Arrow, CubicBezier, Ellipse, Polygon, Polyline, QuadraticBezier, Rectangle};
 use crate::shapes::{Line, Shapeable};
 use kurbo::Shape;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::math::Vector2;
 use rand_distr::{Distribution, Uniform};
 
-impl Composer<TexturedOptions> for Line {
-    fn composed_bounds(&self, options: &TexturedOptions) -> Aabb {
-        self.bounds().loosened(options.stroke_width * 0.5)
-    }
-
-    fn draw_composed(&self, cx: &mut impl piet::RenderContext, options: &TexturedOptions) {
-        let bez_path = compose_textured_line_path(self, options);
-
-        if let Some(fill_color) = options.stroke_color {
-            let fill_brush = cx.solid_brush(fill_color.into());
-            cx.fill(bez_path, &fill_brush);
+// Follow the same outline used by the smooth renderer, including closed edges.
+macro_rules! pencil_outline {
+    ($($ty:ty),*) => {$(
+        impl Composer<TexturedOptions> for $ty {
+            fn composed_bounds(&self, options:&TexturedOptions) -> Aabb {
+                self.bounds().loosened(options.stroke_width)
+            }
+            fn draw_composed(&self, cx:&mut impl piet::RenderContext, options:&TexturedOptions) {
+                let mut options = options.clone();
+                options.pressure_curve = super::PressureCurve::Const;
+                for path in PenPath::trace(self.outline_path()) {
+                    path.draw_composed(cx,&options);
+                    options.advance_seed();
+                }
+            }
         }
-    }
+    )*}
 }
+pencil_outline!(
+    Line,
+    Arrow,
+    Rectangle,
+    Ellipse,
+    QuadraticBezier,
+    CubicBezier,
+    Polyline,
+    Polygon
+);
 
 impl Composer<TexturedOptions> for PenPath {
     fn composed_bounds(&self, options: &TexturedOptions) -> Aabb {
@@ -46,67 +60,53 @@ impl Composer<TexturedOptions> for PenPath {
         let mut options = options.clone();
         let mut prev = self.start;
 
-        for seg in self.segments.iter() {
-            if seg.end().pos == self.start.pos {
-                options.advance_seed();
-                continue;
+        // A faint graphite core keeps light strokes continuous under the grain.
+        let mut core = color;
+        core.a *= 0.18;
+        if self.segments.is_empty() {
+            let radius = options
+                .pressure_curve
+                .apply(options.stroke_width, prev.pressure)
+                * 0.45;
+            cx.fill(
+                kurbo::Circle::new(prev.pos.to_kurbo_point(), radius),
+                &Into::<piet::Color>::into(core),
+            );
+            return;
+        }
+        let mut underlay = kurbo::BezPath::new();
+        for seg in &self.segments {
+            let end = seg.end();
+            let mut local = options.clone();
+            local.stroke_width = options
+                .pressure_curve
+                .apply(options.stroke_width, (prev.pressure + end.pressure) * 0.5);
+            let section = PenPath::new_w_segments(prev, [*seg].into_iter());
+            let mut from = prev.pos;
+            if local.stroke_width > 0. {
+                for el in section.to_kurbo_flattened(0.2).elements() {
+                    if let kurbo::PathEl::LineTo(p) = el {
+                        let to = Vector2::from_kurbo_point(*p);
+                        let line = Line {
+                            start: from,
+                            end: to,
+                        };
+                        if from != to {
+                            full_path.extend(compose_textured_line_path(&line, &local));
+                            underlay.extend(
+                                line.line_w_width_to_rect(local.stroke_width * 0.68)
+                                    .outline_path(),
+                            );
+                            local.advance_seed();
+                        }
+                        from = to;
+                    }
+                }
             }
-
-            let bez_path = match seg {
-                Segment::LineTo { end } => {
-                    let line = Line {
-                        start: prev.pos,
-                        end: end.pos,
-                    };
-
-                    let mut options = options.clone();
-
-                    options.stroke_width = options
-                        .pressure_curve
-                        .apply(options.stroke_width, (prev.pressure + end.pressure) * 0.5);
-
-                    let bez_path = compose_textured_line_path(&line, &options);
-                    prev = *end;
-                    bez_path
-                }
-                Segment::QuadBezTo { end, .. } => {
-                    let line = Line {
-                        start: prev.pos,
-                        end: end.pos,
-                    };
-
-                    let mut options = options.clone();
-
-                    options.stroke_width = options
-                        .pressure_curve
-                        .apply(options.stroke_width, (prev.pressure + end.pressure) * 0.5);
-
-                    let bez_path = compose_textured_line_path(&line, &options);
-                    prev = *end;
-                    bez_path
-                }
-                Segment::CubBezTo { end, .. } => {
-                    let line = Line {
-                        start: prev.pos,
-                        end: end.pos,
-                    };
-
-                    let mut options = options.clone();
-
-                    options.stroke_width = options
-                        .pressure_curve
-                        .apply(options.stroke_width, (prev.pressure + end.pressure) * 0.5);
-
-                    let bez_path = compose_textured_line_path(&line, &options);
-                    prev = *end;
-                    bez_path
-                }
-            };
-
-            full_path.extend(bez_path);
+            prev = end;
             options.advance_seed();
         }
-
+        cx.fill(underlay, &Into::<piet::Color>::into(core));
         cx.fill(full_path, &Into::<piet::Color>::into(color));
     }
 }
@@ -124,9 +124,9 @@ fn compose_textured_line_path(line: &Line, options: &TexturedOptions) -> kurbo::
 
     let area = 4.0 * line_rect.cuboid.half_extents[0] * line_rect.cuboid.half_extents[1];
 
-    // Radii scale with the stroke width, with a weight.
+    // Fine, elongated flecks stay visible at writing sizes.
     let dots_radii = TexturedOptions::DOTS_RADII_DEFAULT
-        * (1.0 + options.stroke_width * TexturedOptions::STROKE_WIDTH_RADII_WEIGHT);
+        * (1.0 + options.stroke_width.sqrt() * TexturedOptions::STROKE_WIDTH_RADII_WEIGHT);
 
     // Ranges for randomization
     let range_x = -line_rect.cuboid.half_extents[0]..line_rect.cuboid.half_extents[0];
@@ -140,7 +140,7 @@ fn compose_textured_line_path(line: &Line, options: &TexturedOptions) -> kurbo::
     let distr_dots_rx = Uniform::try_from(range_dots_rx).unwrap();
     let distr_dots_ry = Uniform::try_from(range_dots_ry).unwrap();
 
-    let n_dots = (area * 0.1 * options.density).round() as i32;
+    let n_dots = (area * 0.17 * options.density).round().min(50000.) as usize;
 
     let mut bez_path = kurbo::BezPath::new();
 

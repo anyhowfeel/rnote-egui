@@ -4,7 +4,6 @@ use roxmltree::{Document, Node, NodeId, ParsingOptions};
 use std::collections::HashMap;
 
 const MAX_DEPTH: usize = 64;
-const MAX_USES: usize = 1000;
 const MAX_FILTER_PRIMITIVES: usize = 64;
 const MAX_RESOURCE_ELEMENTS: usize = 256;
 const MAX_STD_DEVIATION: f64 = 100.0;
@@ -13,18 +12,22 @@ const MAX_STD_DEVIATION: f64 = 100.0;
 pub struct SvgLimits {
     /// Cap on elements after every `<use>` is expanded.
     pub max_elements: usize,
+    /// Cap on `<use>` references before expansion.
+    pub max_uses: usize,
     pub allow_dtd: bool,
 }
 
 /// Strict limits for SVG received from collaboration peers.
 pub const SYNC_LIMITS: SvgLimits = SvgLimits {
     max_elements: 20_000,
+    max_uses: 1_000,
     allow_dtd: false,
 };
 
 /// Looser limits for any SVG about to be rasterized, which may be a large local import.
 pub const RENDER_LIMITS: SvgLimits = SvgLimits {
     max_elements: 200_000,
+    max_uses: 10_000,
     allow_dtd: true,
 };
 
@@ -64,7 +67,11 @@ pub fn check_svg_limits(svg: &str, limits: SvgLimits) -> anyhow::Result<()> {
             ensure!(blur_ok, "blur radius out of range");
         }
     }
-    ensure!(uses <= MAX_USES, "too many <use> elements");
+    ensure!(
+        uses <= limits.max_uses,
+        "too many <use> elements ({uses} > {})",
+        limits.max_uses
+    );
     ensure!(
         primitives <= MAX_FILTER_PRIMITIVES,
         "too many filter primitives"
@@ -140,6 +147,17 @@ mod tests {
             r##"<defs><g id="a"><rect/></g></defs><use href="#a"/><filter id="f"><feGaussianBlur stdDeviation="2 3"/></filter>"##,
         );
         assert!(check_svg_limits(&s, SYNC_LIMITS).is_ok());
+    }
+
+    #[test]
+    fn render_limit_allows_text_heavy_use_with_bounded_expansion() {
+        let body = format!(
+            r##"<defs><path id="glyph" d="M0 0h1v1z"/></defs>{}"##,
+            r##"<use href="#glyph"/>"##.repeat(1_500)
+        );
+        let svg = svg(&body);
+        assert!(check_svg_limits(&svg, SYNC_LIMITS).is_err());
+        assert!(check_svg_limits(&svg, RENDER_LIMITS).is_ok());
     }
 
     #[test]

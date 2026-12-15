@@ -36,6 +36,7 @@ impl StrokeStore {
     #[allow(unused)]
     pub(crate) fn can_select(&self, key: StrokeKey) -> bool {
         self.selection_components.get(key).is_some()
+            && self.layer(key) != Some(super::chrono_comp::StrokeLayer::Document)
     }
 
     pub(crate) fn selected(&self, key: StrokeKey) -> Option<bool> {
@@ -46,6 +47,9 @@ impl StrokeStore {
 
     /// Set if the stroke is currently selected.
     pub(crate) fn set_selected(&mut self, key: StrokeKey, selected: bool) {
+        if selected && !self.can_select(key) {
+            return;
+        }
         if let Some(selection_comp) = Arc::make_mut(&mut self.selection_components)
             .get_mut(key)
             .map(Arc::make_mut)
@@ -75,14 +79,9 @@ impl StrokeStore {
     ///
     /// Does not return the non-selected stroke keys.
     pub(crate) fn selection_keys_as_rendered(&self) -> Vec<StrokeKey> {
-        let keys_sorted_chrono = self.keys_sorted_chrono();
-
-        keys_sorted_chrono
-            .into_iter()
-            .filter(|&key| {
-                !(self.trashed(key).unwrap_or(false)) && (self.selected(key).unwrap_or(false))
-            })
-            .collect::<Vec<StrokeKey>>()
+        let mut selected = self.selection_keys_unordered();
+        self.sort_keys_chrono(&mut selected);
+        selected
     }
 
     /// Generate the bounds that include all selected strokes.

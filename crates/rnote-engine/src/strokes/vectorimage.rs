@@ -5,11 +5,11 @@ use super::{Content, Stroke};
 use crate::document::Format;
 use crate::engine::import::{PdfImportPageSpacing, PdfImportPrefs};
 use crate::typeset::{self, Formula};
-use crate::{Drawable, Svg};
+use crate::{Drawable, Image, Svg};
 use anyhow::anyhow;
 use hayro::{hayro_interpret, hayro_syntax};
 use kurbo::Shape;
-use p2d::bounding_volume::Aabb;
+use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::glamx::DAffine2;
 use p2d::math::Vector2;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -19,11 +19,163 @@ use rnote_compose::ext::{AabbExt, DAffine2Ext};
 use rnote_compose::shapes::Rectangle;
 use rnote_compose::shapes::Shapeable;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 /// The size formulas are typeset at, before any scaling.
 const FORMULA_FONT_SIZE: f64 = 32.0;
+const SVG_TREE_CACHE_CAPACITY: usize = 2;
+const SVG_PREVIEW_SCALE: f64 = 0.5;
+const SVG_PREVIEW_MAX_PIXELS: f64 = 4_000_000.0;
+
+struct SvgRenderCacheEntry {
+    source: VectorImage,
+    tree: usvg::Tree,
+    document_scale: f64,
+    preview: OnceLock<Option<Image>>,
+}
+
+static SVG_TREE_CACHE: LazyLock<Mutex<VecDeque<Arc<SvgRenderCacheEntry>>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+fn remove_redundant_page_clips(svg: &mut String, tree: &usvg::Tree) {
+    // Hayro wraps individual runs in the PDF's page clip. resvg allocates
+    // an isolated layer per clipped group, including page-sized backgrounds.
+    // Only drop a clip if every reference is a top-level group fully inside
+    // the same plain rectangle. Leave nested clips and real crops intact.
+    let mut redundant = std::collections::HashMap::new();
+    let children = match tree.root().children() {
+        [usvg::Node::Group(wrapper)] if wrapper.clip_path().is_none() => wrapper.children(),
+        children => children,
+    };
+    for node in children {
+        let usvg::Node::Group(group) = node else {
+            continue;
+        };
+        let Some(clip) = group.clip_path() else {
+            continue;
+        };
+        if clip.clip_path().is_some()
+            || !clip.transform().is_identity()
+            || !group.transform().is_identity()
+        {
+            continue;
+        }
+        let [usvg::Node::Path(path)] = clip.root().children() else {
+            continue;
+        };
+        let rect = path.data().bounds();
+        let bounds = group.layer_bounding_box();
+        if path.abs_transform().is_identity()
+            && path.is_visible()
+            && path.fill().is_some()
+            && path.data() == &usvg::tiny_skia_path::PathBuilder::from_rect(rect)
+            && bounds.left() > rect.left()
+            && bounds.top() > rect.top()
+            && bounds.right() < rect.right()
+            && bounds.bottom() < rect.bottom()
+        {
+            *redundant.entry(clip.id()).or_insert(0usize) += 1;
+        }
+    }
+    for (id, count) in redundant {
+        let attr = format!(" clip-path=\"url(#{id})\"");
+        if svg.matches(&attr).count() == count {
+            *svg = svg.replace(&attr, "");
+        }
+    }
+}
+
+fn cached_svg_assets(image: &VectorImage) -> anyhow::Result<Arc<SvgRenderCacheEntry>> {
+    let matches = |entry: &SvgRenderCacheEntry| {
+        let source = &entry.source;
+        source.rectangle.affine == image.rectangle.affine
+            && source.rectangle.cuboid.half_extents == image.rectangle.cuboid.half_extents
+            && source.intrinsic_size == image.intrinsic_size
+            && source.svg_data == image.svg_data
+    };
+    {
+        let mut cache = SVG_TREE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = cache.iter().position(|entry| matches(entry)) {
+            let entry = cache.remove(index).expect("located SVG tree cache entry");
+            cache.push_back(entry.clone());
+            return Ok(entry);
+        }
+    }
+
+    // Nesting an SVG inside another SVG makes usvg introduce viewport clips.
+    // resvg then allocates and masks page-sized layers even for a small crop.
+    // For ordinary unrotated pages the output pixmap already clips the page.
+    let scale = image.bounds().extents() / image.intrinsic_size;
+    let (tree, document_scale) = if image.rectangle.affine.matrix2 == DAffine2::IDENTITY.matrix2
+        && scale.x.is_finite()
+        && scale.x > 0.0
+        && (scale.x - scale.y).abs() <= scale.x * 1e-6
+    {
+        (rnote_render::parse_svg(&image.svg_data)?, scale.x)
+    } else {
+        (
+            rnote_render::parse_svg(&image.gen_svg()?.to_document())?,
+            1.0,
+        )
+    };
+    let entry = Arc::new(SvgRenderCacheEntry {
+        tree,
+        document_scale,
+        source: image.clone(),
+        preview: OnceLock::new(),
+    });
+    let mut cache = SVG_TREE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.iter().find(|entry| matches(entry)) {
+        return Ok(cached.clone());
+    }
+    cache.push_back(entry.clone());
+    while cache.len() > SVG_TREE_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    Ok(entry)
+}
+
+impl SvgRenderCacheEntry {
+    fn rasterize(
+        &self,
+        scale: f64,
+        offset: Vector2,
+        extent: Vector2,
+    ) -> anyhow::Result<rnote_render::Pixels> {
+        let offset = offset / self.document_scale;
+        let extent = extent / self.document_scale;
+        rnote_render::rasterize_svg_tree_region(
+            &self.tree,
+            scale * self.document_scale,
+            offset.x,
+            offset.y,
+            extent.x,
+            extent.y,
+        )
+    }
+}
+
+fn page_preview(assets: &SvgRenderCacheEntry, bounds: Aabb) -> Option<Image> {
+    let extent = bounds.extents();
+    let area = (extent.x * extent.y).max(1.0);
+    let preview_scale = SVG_PREVIEW_SCALE.min((SVG_PREVIEW_MAX_PIXELS / area).sqrt());
+    let preview_pixels = assets
+        .rasterize(preview_scale, Vector2::ZERO, extent)
+        .ok()?;
+    // Never double-paint translucent artwork. Ignore edge rounding on opaque pages.
+    preview_pixels
+        .data
+        .chunks_exact(4)
+        .enumerate()
+        .all(|(i, p)| {
+            let w = preview_pixels.width as usize;
+            p[3] == 255 || i % w == w - 1 || i / w == preview_pixels.height as usize - 1
+        })
+        .then(|| Image::from_pixels(preview_pixels, bounds))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename = "vectorimage")]
@@ -85,14 +237,40 @@ impl Content for VectorImage {
 
     fn gen_images(
         &self,
-        _viewport: Aabb,
+        viewport: Aabb,
         image_scale: f64,
     ) -> Result<GeneratedContentImages, anyhow::Error> {
-        // always generate full stroke images for vectorimages, they are too expensive to be repeatedly rendered
-        // Rasterized directly, drawing a rasterization into another image would blur it
-        Ok(GeneratedContentImages::Full(vec![
-            self.gen_svg()?.gen_image(image_scale)?,
-        ]))
+        // PDF pages can be extremely large. Rasterize only the visible part so a
+        // multi-page document does not allocate a full-resolution texture per page.
+        let bounds = self.bounds();
+        let Some(visible_bounds) = viewport.intersection(&bounds) else {
+            return Ok(GeneratedContentImages::Partial {
+                images: vec![],
+                viewport,
+            });
+        };
+        let assets = cached_svg_assets(self)?;
+        let offset = visible_bounds.mins - bounds.mins;
+        let extent = visible_bounds.extents();
+        // During zoom-out the viewport can grow before the permanent scale
+        // changes. Bound temporary allocations even with overscan on all sides.
+        let scale = image_scale
+            .min(8192. / extent.max_element())
+            .min((16_777_216. / extent.element_product()).sqrt());
+        let image = Image::from_pixels(assets.rasterize(scale, offset, extent)?, visible_bounds);
+        if viewport.contains(&bounds) {
+            return Ok(GeneratedContentImages::Full(vec![image]));
+        }
+        Ok(GeneratedContentImages::Partial {
+            images: assets
+                .preview
+                .get_or_init(|| page_preview(&assets, bounds))
+                .iter()
+                .cloned()
+                .chain([image])
+                .collect(),
+            viewport,
+        })
     }
 
     fn update_geometry(&mut self) {}
@@ -240,7 +418,7 @@ impl VectorImage {
         page_range: Option<Range<usize>>,
         format: &Format,
         password: Option<String>,
-    ) -> Result<Vec<Self>, anyhow::Error> {
+    ) -> Result<Vec<Stroke>, anyhow::Error> {
         // TODO: how to avoid this allocation without lifetime issues?
         let data = Arc::new(to_be_read.to_vec());
         let pdf = if let Some(password) = password {
@@ -287,10 +465,8 @@ impl VectorImage {
 
         let x = insert_pos[0];
         let mut y = insert_pos[1];
-        let render_cache = hayro_svg::RenderCache::new();
-
-        // TODO: investigate if this can be parallelized with rayon's `par_iter()`
-        let svgs = page_range
+        let first_page = page_range.start;
+        let page_jobs = page_range
             .filter_map(|page_i| {
                 let page = pages.get(page_i)?;
                 let (intrinsic_width, intrinsic_height) = {
@@ -326,26 +502,125 @@ impl VectorImage {
                         }
                     }
                 };
-                let svg_data = hayro_svg::convert(
-                    page,
-                    &render_cache,
-                    &interpreter_settings,
-                    &render_settings,
+                Some((page_i, page, bounds))
+            })
+            .collect::<Vec<_>>();
+
+        // Convert pages concurrently. Each Rayon worker reuses its cache for the
+        // pages it handles, avoiding both serial conversion and a shared lock.
+        let convert_started = Instant::now();
+        let converted: Vec<_> = page_jobs
+            .into_par_iter()
+            .map_init(
+                hayro_svg::RenderCache::new,
+                |render_cache, (_, page, bounds)| {
+                    let svg_data = hayro_svg::convert(
+                        page,
+                        render_cache,
+                        &interpreter_settings,
+                        &render_settings,
+                    );
+                    // Keep Hayro's shared glyph definitions. Serializing the parsed
+                    // tree would expand every glyph occurrence into a separate path.
+                    // Namespace IDs as pages can share a single SVG on export.
+                    let prefix = rnote_compose::utils::svg_random_id_prefix();
+                    let mut svg_data = svg_data
+                        .replace(" id=\"", &format!(" id=\"{prefix}"))
+                        .replace("href=\"#", &format!("href=\"#{prefix}"))
+                        .replace("url(#", &format!("url(#{prefix}"));
+                    if pdf_import_prefs.adjust_document {
+                        // usvg ignores the CSS background. Make the page opaque so
+                        // the cached preview can safely sit under a sharp crop.
+                        if let Some(end) = svg_data.find('>') {
+                            svg_data.insert_str(
+                                end + 1,
+                                r#"<rect width="100%" height="100%" fill="white"/>"#,
+                            );
+                        }
+                    }
+                    // Only retain compact XML produced by Hayro. Arbitrary SVG
+                    // imports still go through from_svg_str and its normalizer.
+                    rnote_render::parse_svg(&svg_data)
+                        .map(|tree| {
+                            remove_redundant_page_clips(&mut svg_data, &tree);
+                            let size = tree.size();
+                            Stroke::VectorImage(Self {
+                                svg_data,
+                                intrinsic_size: Vector2::new(
+                                    size.width() as f64,
+                                    size.height() as f64,
+                                ),
+                                rectangle: Rectangle {
+                                    cuboid: p2d::shape::Cuboid::new(bounds.extents() * 0.5),
+                                    affine: DAffine2::from_translation(bounds.center()),
+                                },
+                                formula: None,
+                            })
+                        })
+                        .map_err(|err| (bounds, err))
+                },
+            )
+            .collect();
+        let fallback_count = converted.iter().filter(|result| result.is_err()).count();
+        tracing::info!(
+            pages = converted.len(),
+            fallback_pages = fallback_count,
+            elapsed_ms = convert_started.elapsed().as_millis(),
+            "converted and validated PDF page SVGs"
+        );
+        // Retry only failed pages directly from PDF, retaining their original layout.
+        // The SVG parser's resource limits still apply to all vector imports.
+        let cache = hayro::RenderCache::new();
+        let fallback_started = Instant::now();
+        let strokes = converted
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let (bounds, err) = match result {
+                    Ok(stroke) => return Ok(stroke),
+                    Err(failure) => failure,
+                };
+                let page_i = first_page + index;
+                tracing::warn!("Rendering PDF page {} as a bitmap: {err}", page_i + 1);
+                let page = pages
+                    .get(page_i)
+                    .ok_or_else(|| anyhow!("Missing PDF page {}", page_i + 1))?;
+                let size = bounds.extents();
+                let scale = pdf_import_prefs.bitmap_scalefactor;
+                let pixels = (size.x * scale).ceil() * (size.y * scale).ceil();
+                anyhow::ensure!(
+                    pixels > 0. && pixels <= super::BitmapImage::MAX_PDF_PAGE_PIXELS,
+                    "PDF page {} exceeds the bitmap limit. Reduce the bitmap scale.",
+                    page_i + 1
                 );
-                let svg = Svg { svg_data, bounds };
-
-                Some(svg)
-            })
-            .collect::<Vec<Svg>>();
-
-        svgs.into_par_iter()
-            .map(|svg| {
-                Self::from_svg_str(
-                    svg.svg_data.as_str(),
-                    svg.bounds.mins,
-                    ImageSizeOption::ImposeSize(svg.bounds.extents()),
+                let zoom = (scale * page_zoom_fit) as f32;
+                let settings = hayro::PixmapSettings {
+                    x_scale: zoom,
+                    y_scale: zoom,
+                    bg_color: hayro::vello_cpu::color::AlphaColor::WHITE,
+                };
+                let png = hayro::render(
+                    page,
+                    &cache,
+                    &interpreter_settings,
+                    &Default::default(),
+                    &settings,
                 )
+                .into_png()?;
+                super::BitmapImage::from_image_bytes(
+                    &png,
+                    bounds.mins,
+                    ImageSizeOption::ImposeSize(size),
+                )
+                .map(Stroke::BitmapImage)
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        tracing::info!(
+            pages = strokes.len(),
+            fallback_pages = fallback_count,
+            elapsed_ms = fallback_started.elapsed().as_millis(),
+            "finished PDF page import"
+        );
+        Ok(strokes)
     }
 }

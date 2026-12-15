@@ -136,6 +136,10 @@ impl EngineDocument {
         })
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn mark_saved(&mut self, revision: u64) {
         if revision == self.revision {
             self.unsaved_changes = false;

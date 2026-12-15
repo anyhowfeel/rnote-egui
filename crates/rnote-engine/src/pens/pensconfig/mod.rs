@@ -62,20 +62,36 @@ impl Default for PensConfig {
 }
 
 impl PensConfig {
-    pub fn set_all_stroke_colors(&mut self, stroke_color: Color) {
-        self.brush_config.marker_options.stroke_color = Some(stroke_color);
-        self.brush_config.solid_options.stroke_color = Some(stroke_color);
-        self.brush_config.textured_options.stroke_color = Some(stroke_color);
-        self.shaper_config.smooth_options.stroke_color = Some(stroke_color);
-        self.shaper_config.rough_options.stroke_color = Some(stroke_color);
-        self.typewriter_config.text_style.color = stroke_color;
-    }
-
-    pub fn set_all_fill_colors(&mut self, fill_color: Color) {
-        self.brush_config.marker_options.fill_color = Some(fill_color);
-        self.brush_config.solid_options.fill_color = Some(fill_color);
-        self.shaper_config.smooth_options.fill_color = Some(fill_color);
-        self.shaper_config.rough_options.fill_color = Some(fill_color);
+    pub fn set_pen_colors(&mut self, pen: PenStyle, stroke: Color, fill: Color) {
+        use brushconfig::BrushStyle;
+        use shaperconfig::ShaperStyle;
+        match pen {
+            PenStyle::Brush => match self.brush_config.style {
+                BrushStyle::Solid => {
+                    self.brush_config.solid_options.stroke_color = Some(stroke);
+                    self.brush_config.solid_options.fill_color = Some(fill);
+                }
+                BrushStyle::Marker => {
+                    self.brush_config.marker_options.stroke_color = Some(stroke);
+                    self.brush_config.marker_options.fill_color = Some(fill);
+                }
+                BrushStyle::Textured => {
+                    self.brush_config.textured_options.stroke_color = Some(stroke)
+                }
+            },
+            PenStyle::Shaper => match self.shaper_config.style {
+                ShaperStyle::Smooth | ShaperStyle::Textured => {
+                    self.shaper_config.smooth_options.stroke_color = Some(stroke);
+                    self.shaper_config.smooth_options.fill_color = Some(fill);
+                }
+                ShaperStyle::Rough => {
+                    self.shaper_config.rough_options.stroke_color = Some(stroke);
+                    self.shaper_config.rough_options.fill_color = Some(fill);
+                }
+            },
+            PenStyle::Typewriter => self.typewriter_config.text_style.color = stroke,
+            PenStyle::Selector | PenStyle::Eraser | PenStyle::Tools => {}
+        }
     }
 
     /// Get the current registered shortcuts.

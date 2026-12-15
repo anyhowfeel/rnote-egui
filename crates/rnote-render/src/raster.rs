@@ -38,6 +38,159 @@ pub fn rasterize_svg(svg: &str, scale: f64) -> anyhow::Result<Pixels> {
     Ok(into_pixels(pixmap))
 }
 
+/// Rasterizes a region of an already parsed SVG tree. The region is in the
+/// tree's user coordinates, so callers can reuse the parsed tree while panning.
+pub fn rasterize_svg_tree_region(
+    tree: &usvg::Tree,
+    scale: f64,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> anyhow::Result<Pixels> {
+    let width_px = (width * scale).ceil().max(1.0) as u32;
+    let height_px = (height * scale).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(width_px, height_px)?;
+    let scale = scale as f32;
+    let transform = Transform::from_scale(scale, scale)
+        .post_translate(-(x as f32) * scale, -(y as f32) * scale);
+    let root = tree.root();
+    if walkable(root) && has_clip_layer(root) {
+        render_canvas_bounded(root, transform, &mut pixmap.as_mut());
+    } else {
+        resvg::render(tree, transform, &mut pixmap.as_mut());
+    }
+    Ok(into_pixels(pixmap))
+}
+
+/// resvg sizes an isolated layer up to 5x the canvas on each axis, so a crop of a page-wide
+/// clipped group costs up to 25x the crop. Clip and opacity are per-pixel, so those layers
+/// are cut to the canvas here. Every other subtree is handed to resvg whole.
+fn render_canvas_bounded(parent: &usvg::Group, ts: Transform, canvas: &mut PixmapMut) {
+    for node in parent.children() {
+        match node {
+            usvg::Node::Group(group) if is_clip_layer(group) => {
+                render_bounded_layer(group, ts.pre_concat(group.transform()), canvas)
+            }
+            usvg::Node::Group(group)
+                if !group.should_isolate() && walkable(group) && has_clip_layer(group) =>
+            {
+                render_canvas_bounded(group, ts.pre_concat(group.transform()), canvas)
+            }
+            node => {
+                // render_node shifts by the node's absolute bounds; cancel that to keep `ts`.
+                // The parent is walkable, so the bounds exist.
+                if let Some(bounds) = node.abs_layer_bounding_box() {
+                    resvg::render_node(node, ts.pre_translate(bounds.x(), bounds.y()), canvas);
+                }
+            }
+        }
+    }
+}
+
+/// resvg::render_node skips horizontal and vertical paths, which have no fill bounds.
+fn walkable(group: &usvg::Group) -> bool {
+    group
+        .children()
+        .iter()
+        .all(|node| node.abs_layer_bounding_box().is_some())
+}
+
+fn has_clip_layer(group: &usvg::Group) -> bool {
+    group.children().iter().any(|node| {
+        matches!(node, usvg::Node::Group(group) if is_clip_layer(group) || has_clip_layer(group))
+    })
+}
+
+fn is_clip_layer(group: &usvg::Group) -> bool {
+    group.should_isolate()
+        && group.filters().is_empty()
+        && group.mask().is_none()
+        && group.blend_mode() == usvg::BlendMode::Normal
+        && group.clip_path().is_none_or(is_plain_clip)
+        && walkable(group)
+}
+
+fn is_plain_clip(clip: &usvg::ClipPath) -> bool {
+    clip.clip_path().is_none_or(is_plain_clip)
+        && clip.root().children().iter().all(|node| {
+            matches!(node, usvg::Node::Path(path)
+                if path.fill().is_none_or(|fill| matches!(fill.paint(), usvg::Paint::Color(_))))
+        })
+}
+
+fn render_bounded_layer(group: &usvg::Group, ts: Transform, canvas: &mut PixmapMut) {
+    let Some(bounds) = group.layer_bounding_box().transform(ts) else {
+        return;
+    };
+    // Same 2px anti-aliasing margin as resvg.
+    let x0 = (bounds.left().floor() - 2.).max(0.);
+    let y0 = (bounds.top().floor() - 2.).max(0.);
+    let x1 = (bounds.right().ceil() + 2.).min(canvas.width() as f32);
+    let y1 = (bounds.bottom().ceil() + 2.).min(canvas.height() as f32);
+    let Some(mut layer) = (x1 > x0 && y1 > y0)
+        .then(|| Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32))
+        .flatten()
+    else {
+        return;
+    };
+    let ts = Transform::from_translate(-x0, -y0).pre_concat(ts);
+    render_canvas_bounded(group, ts, &mut layer.as_mut());
+    if let Some(clip) = group.clip_path() {
+        apply_plain_clip(clip, ts, &mut layer);
+    }
+    let paint = PixmapPaint {
+        opacity: group.opacity().get(),
+        ..PixmapPaint::default()
+    };
+    canvas.draw_pixmap(
+        x0 as i32,
+        y0 as i32,
+        layer.as_ref(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+}
+
+/// resvg's clip algorithm, on a layer-sized buffer.
+fn apply_plain_clip(clip: &usvg::ClipPath, ts: Transform, layer: &mut Pixmap) {
+    let Some(mut clip_pixmap) = Pixmap::new(layer.width(), layer.height()) else {
+        return;
+    };
+    clip_pixmap.fill(tiny_skia::Color::BLACK);
+    let clip_ts = ts.pre_concat(clip.transform());
+    for node in clip.root().children() {
+        let usvg::Node::Path(path) = node else {
+            continue;
+        };
+        let Some(fill) = path.fill().filter(|_| path.is_visible()) else {
+            continue;
+        };
+        let (bounds, usvg::Paint::Color(c)) = (path.data().bounds(), fill.paint()) else {
+            continue;
+        };
+        if bounds.width() == 0. || bounds.height() == 0. {
+            continue;
+        }
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(c.red, c.green, c.blue, fill.opacity().to_u8());
+        paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
+        paint.blend_mode = tiny_skia::BlendMode::Clear;
+        let rule = match fill.rule() {
+            usvg::FillRule::NonZero => tiny_skia::FillRule::Winding,
+            usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+        };
+        clip_pixmap.fill_path(path.data(), &paint, rule, clip_ts, None);
+    }
+    if let Some(inner) = clip.clip_path() {
+        apply_plain_clip(inner, ts, layer);
+    }
+    let mut mask = Mask::from_pixmap(clip_pixmap.as_ref(), tiny_skia::MaskType::Alpha);
+    mask.invert();
+    layer.apply_mask(&mask);
+}
+
 /// Largest pixel buffer ever allocated (256 MiB of RGBA8), so hostile sizes fail instead of aborting.
 const MAX_PIXELS: u64 = 1 << 26;
 

@@ -704,8 +704,8 @@ impl ImportPdfDialog {
                 );
                 form::switch_row(
                     ui,
-                    &tr("Adjust Document"),
-                    &tr("Whether the document layout should be adjusted to the Pdf"),
+                    &tr("PDF Editor Mode"),
+                    &tr("Fixed pages with locked PDF backgrounds. Annotate and export as PDF."),
                     &mut prefs.adjust_document,
                 );
                 ui.add_enabled_ui(!prefs.adjust_document, |ui| {

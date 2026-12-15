@@ -37,7 +37,7 @@ choice!(PenStyle {
 
 choice!(BrushStyle {
     Solid => "Solid", "pen-brush-style-solid-symbolic";
-    Marker => "Marker", "pen-brush-style-marker-symbolic";
+    Marker => "Highlighter / Marker", "pen-brush-style-marker-symbolic";
     Textured => "Textured", "pen-brush-style-textured-symbolic";
 });
 
@@ -74,6 +74,7 @@ choice!(TexturedDotsDistribution {
 choice!(ShaperStyle {
     Smooth => "Smooth", "pen-shaper-style-smooth-symbolic";
     Rough => "Rough", "pen-shaper-style-rough-symbolic";
+    Textured => "Pencil", "pen-brush-style-textured-symbolic";
 });
 
 choice!(LineCap {

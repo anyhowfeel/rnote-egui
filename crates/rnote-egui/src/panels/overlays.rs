@@ -82,6 +82,8 @@ impl Toasts {
                 for toast in &self.toasts {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // The close button is taller than a text row: size the row first so the label centers on it.
+                            ui.set_min_height(icons::BUTTON_SIZE);
                             ui.label(&toast.text);
                             if let Some((label, action)) = &toast.button
                                 && ui.button(label).clicked()

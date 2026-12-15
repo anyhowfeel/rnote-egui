@@ -1,5 +1,6 @@
 // Imports
 use super::frame::{push_border, push_fill, rgba};
+use crate::document::background::PatternStyle;
 use crate::drawable::DrawableOnDoc;
 use crate::engine::visual_debug;
 use crate::{Document, Image, engine_view};
@@ -49,6 +50,7 @@ impl Engine {
         self.store.clear_rendering();
         self.background_tile_texture.take();
         self.origin_indicator_texture.take();
+        self.highlight_cache.get_mut().unwrap().take();
         widget_flags.redraw = true;
         widget_flags
     }
@@ -59,22 +61,25 @@ impl Engine {
         let image_scale = self.camera.image_scale();
         let scale_factor = self.camera.scale_factor();
 
-        match self
-            .document
-            .config
-            .background
-            .gen_tile_image(image_scale)
-            .and_then(|image| image.to_texture())
-        {
-            Ok(texture) => {
-                self.background_tile_texture = Some(texture);
-            }
-            Err(e) => {
-                error!("Regenerating background tile image failed, Err: {e:?}");
-                return widget_flags;
+        if self.document.config.background.pattern == PatternStyle::None {
+            self.background_tile_texture = None;
+        } else {
+            match self
+                .document
+                .config
+                .background
+                .gen_tile_image(image_scale)
+                .and_then(|image| image.to_texture())
+            {
+                Ok(texture) => {
+                    self.background_tile_texture = Some(texture);
+                }
+                Err(e) => {
+                    error!("Regenerating background tile image failed, Err: {e:?}");
+                    return widget_flags;
+                }
             }
         }
-
         match gen_origin_indicator_image(scale_factor).and_then(|image| image.to_texture()) {
             Ok(texture) => {
                 self.origin_indicator_texture = Some(texture);
@@ -115,9 +120,37 @@ impl Engine {
         let (non_highlighter_keys, highlighter_keys) = self
             .store
             .stroke_keys_as_rendered_intersecting_bounds_partitioned(self.camera.viewport());
+        let mut merged = Vec::new();
         for key in non_highlighter_keys {
-            self.store
-                .push_stroke_key_to_frame(&mut frame, key, transform, Blend::SourceOver);
+            if self
+                .store
+                .get_stroke_ref(key)
+                .is_some_and(super::highlights::merged)
+            {
+                merged.push(self.store.get_stroke_arc(key).unwrap());
+            } else if self.store.has_live_ink(key)
+                && let Some(stroke) = self.store.get_stroke_ref(key)
+            {
+                use crate::Drawable;
+                use rnote_compose::shapes::Shapeable;
+                if let Some(bounds) = stroke.bounds().intersection(&self.camera.viewport()) {
+                    let screen = self.camera.transform_bounds(bounds).loosened(1.);
+                    if let Err(err) =
+                        super::frame::push_rasterized(&mut frame, screen, scale_factor, |cx| {
+                            cx.transform(transform);
+                            stroke.draw(cx, self.camera.image_scale())
+                        })
+                    {
+                        error!("Rendering live ink failed: {err}");
+                    }
+                }
+            } else {
+                self.store
+                    .push_stroke_key_to_frame(&mut frame, key, transform, Blend::SourceOver);
+            }
+        }
+        if let Err(err) = self.push_highlights(&mut frame, merged, transform) {
+            error!("Rendering merged highlights failed: {err}");
         }
         for key in highlighter_keys {
             self.store
@@ -195,8 +228,11 @@ impl Engine {
             self.document.config.background.color,
         );
 
-        if let Some(texture) = &self.background_tile_texture {
-            for tile_bounds in self.camera.viewport().split_extended_origin_aligned(
+        if self.document.config.background.pattern != PatternStyle::None
+            && let Some(texture) = &self.background_tile_texture
+            && let Some(visible) = self.camera.viewport().intersection(&self.document.bounds())
+        {
+            for tile_bounds in visible.split_extended_origin_aligned(
                 self.document.config.background.tile_size(),
                 SplitOrder::default(),
             ) {
@@ -217,7 +253,10 @@ impl Engine {
         let border_width = 1.0 / self.camera.total_zoom();
         let viewport = self.camera.viewport();
 
-        for page_bounds in self.document.bounds().split_extended_origin_aligned(
+        let Some(visible) = viewport.intersection(&self.document.bounds()) else {
+            return;
+        };
+        for page_bounds in visible.split_extended_origin_aligned(
             self.document.config.format.size(),
             SplitOrder::default(),
         ) {

@@ -17,14 +17,14 @@ homepage = "https://github.com/anyhowfeel/rnote-egui"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anyhowfeel/rnote-egui"
 rust-version = "1.96"
-version = "0.15.0"
+version = "0.15.1"
 
 [workspace.dependencies]
-rnote-compose = { version = "0.15.0", path = "crates/rnote-compose" }
-rnote-engine = { version = "0.15.0", path = "crates/rnote-engine" }
-rnote-frame = { version = "0.15.0", path = "crates/rnote-frame" }
-rnote-render = { version = "0.15.0", path = "crates/rnote-render" }
-rnote-collab = { version = "0.15.0", path = "crates/rnote-collab" }
+rnote-compose = { version = "0.15.1", path = "crates/rnote-compose" }
+rnote-engine = { version = "0.15.1", path = "crates/rnote-engine" }
+rnote-frame = { version = "0.15.1", path = "crates/rnote-frame" }
+rnote-render = { version = "0.15.1", path = "crates/rnote-render" }
+rnote-collab = { version = "0.15.1", path = "crates/rnote-collab" }
 
 anyhow = "1.0"
 approx = "0.5.1"
@@ -34,6 +34,9 @@ chrono = "0.4.45"
 clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12.0"
 flate2 = "1.1"
+sha2 = "0.11"
+ureq = "3.6"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 formel = { version = "0.4.1", features = ["mathml_parser", "svg"] }
 fontique = { version = "0.14.0", features = ["fontconfig-dlopen"] }
 futures = "0.3.34"

@@ -5,7 +5,7 @@ use super::i18n::tr;
 use eframe::egui::{self, Response, Sense, Ui, Vec2};
 use std::ops::RangeInclusive;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StrokeWidthPicker {
     pub presets: [f64; 3],
     pub active_preset: Option<usize>,
@@ -46,8 +46,17 @@ impl StrokeWidthPicker {
     pub fn show(&mut self, ui: &mut Ui, width: &mut f64) -> Response {
         let mut changed = false;
         let mut response = super::bar(ui, self.vertical, |ui| {
+            if self
+                .active_preset
+                .is_none_or(|i| self.presets.get(i) != Some(width))
+            {
+                self.active_preset = self.presets.iter().position(|v| v == width);
+            }
+            ui.spacing_mut().interact_size.x = PREVIEW_SIZE;
+            ui.spacing_mut().button_padding.x = 1.;
             let spin = ui
-                .add(
+                .add_sized(
+                    Vec2::splat(PREVIEW_SIZE),
                     egui::DragValue::new(width)
                         .range(self.range.clone())
                         .speed(0.1)

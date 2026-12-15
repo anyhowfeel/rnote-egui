@@ -31,6 +31,12 @@ pub struct SmoothOptions {
     /// Line cap.
     #[serde(rename = "line_cap")]
     pub line_cap: LineCap,
+    /// Length multiplier relative to the selected pattern.
+    pub dash_length: f64,
+    /// Gap multiplier relative to the selected pattern.
+    pub dash_gap: f64,
+    /// Paint overlapping marker strokes of this color and opacity as one layer.
+    pub merge_highlights: bool,
     /// The inner piet::StrokeStyle, computed using the stroke_width, line_style, and line_cap.
     #[serde(skip)]
     pub piet_stroke_style: piet::StrokeStyle,
@@ -48,7 +54,16 @@ impl Default for SmoothOptions {
             pressure_curve: PressureCurve::default(),
             line_style,
             line_cap,
-            piet_stroke_style: Self::compute_piet_stroke_style(stroke_width, line_style, line_cap),
+            merge_highlights: false,
+            dash_length: 1.,
+            dash_gap: 1.,
+            piet_stroke_style: Self::compute_piet_stroke_style(
+                stroke_width,
+                line_style,
+                line_cap,
+                1.,
+                1.,
+            ),
         }
     }
 }
@@ -61,6 +76,8 @@ impl SmoothOptions {
         stroke_width: f64,
         line_style: LineStyle,
         line_cap: LineCap,
+        length: f64,
+        gap: f64,
     ) -> piet::StrokeStyle {
         let mut dash_pattern = line_style.as_unscaled_vector();
         match line_cap {
@@ -77,16 +94,34 @@ impl SmoothOptions {
                 }
             }),
         };
+        if let [paint, space] = dash_pattern.as_mut_slice() {
+            if !line_style.is_dotted() {
+                *paint *= length.clamp(0.25, 4.);
+            }
+            // Round caps extend half a width into the gap at each end.
+            let cap = if line_cap == LineCap::Rounded {
+                stroke_width
+            } else {
+                0.
+            };
+            *space = cap + (*space - cap) * gap.clamp(0.25, 4.);
+        }
         let mut stroke_style = piet::StrokeStyle::new();
         stroke_style.set_dash_pattern(dash_pattern);
         stroke_style.set_line_cap(line_cap.into());
+        stroke_style.set_line_join(piet::LineJoin::Round);
         stroke_style
     }
 
     /// Updates the inner piet::Strokestyle
     pub fn update_piet_stroke_style(&mut self) {
-        self.piet_stroke_style =
-            Self::compute_piet_stroke_style(self.stroke_width, self.line_style, self.line_cap);
+        self.piet_stroke_style = Self::compute_piet_stroke_style(
+            self.stroke_width,
+            self.line_style,
+            self.line_cap,
+            self.dash_length,
+            self.dash_gap,
+        );
     }
 
     /// Updates the line cap
@@ -130,6 +165,9 @@ impl<'de> Deserialize<'de> for SmoothOptions {
             pub line_style: LineStyle,
             #[serde(rename = "line_cap")]
             pub line_cap: LineCap,
+            pub merge_highlights: bool,
+            pub dash_length: f64,
+            pub dash_gap: f64,
         }
 
         impl From<SmoothOptions> for SmoothOptionsPrecursor {
@@ -141,6 +179,9 @@ impl<'de> Deserialize<'de> for SmoothOptions {
                     pressure_curve: value.pressure_curve,
                     line_style: value.line_style,
                     line_cap: value.line_cap,
+                    merge_highlights: value.merge_highlights,
+                    dash_length: value.dash_length,
+                    dash_gap: value.dash_gap,
                 }
             }
         }
@@ -160,10 +201,15 @@ impl<'de> Deserialize<'de> for SmoothOptions {
             pressure_curve: precursor.pressure_curve,
             line_style: precursor.line_style,
             line_cap: precursor.line_cap,
+            merge_highlights: precursor.merge_highlights,
+            dash_length: precursor.dash_length,
+            dash_gap: precursor.dash_gap,
             piet_stroke_style: Self::compute_piet_stroke_style(
                 precursor.stroke_width,
                 precursor.line_style,
                 precursor.line_cap,
+                precursor.dash_length,
+                precursor.dash_gap,
             ),
         })
     }
@@ -231,7 +277,7 @@ impl LineStyle {
     fn as_unscaled_vector(&self) -> Vec<f64> {
         match self {
             Self::Solid => Vec::new(),
-            Self::Dotted => vec![0.0, 0.0], // LineCap must be set to 'Rounded'
+            Self::Dotted => vec![0.001, 0.0], // LineCap must be set to 'Rounded'
             Self::DashedNarrow => vec![1.0, 0.618], // golden ratio, the longer segment is the dash itself
             Self::DashedEquidistant => vec![1.0, 1.0],
             Self::DashedWide => vec![1.0, 1.618], // golden ratio, the longer segment is the space between dashes

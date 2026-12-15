@@ -36,6 +36,9 @@ slotmap::new_key_type! {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename = "history_entry")]
 pub struct HistoryEntry {
+    /// Old and new heights for a fixed-page operation, in memory only.
+    #[serde(skip)]
+    page_resize: Option<(f64, f64)>,
     #[serde(rename = "stroke_components")]
     pub stroke_components: Arc<SlotMap<StrokeKey, Arc<Stroke>>>,
     #[serde(rename = "trash_components")]
@@ -49,6 +52,7 @@ pub struct HistoryEntry {
 impl Default for HistoryEntry {
     fn default() -> Self {
         Self {
+            page_resize: None,
             stroke_components: Arc::new(SlotMap::with_key()),
             trash_components: Arc::new(SecondaryMap::new()),
             chrono_components: Arc::new(SecondaryMap::new()),
@@ -189,6 +193,7 @@ impl StrokeStore {
     /// Create a history entry from the current state.
     pub(crate) fn create_history_entry(&self) -> HistoryEntry {
         HistoryEntry {
+            page_resize: None,
             stroke_components: Arc::clone(&self.stroke_components),
             trash_components: Arc::clone(&self.trash_components),
             chrono_components: Arc::clone(&self.chrono_components),
@@ -216,6 +221,39 @@ impl StrokeStore {
 
         let all_strokes = self.stroke_keys_unordered();
         self.set_rendering_dirty_for_strokes(&all_strokes);
+    }
+
+    pub(crate) fn record_page_resize(&mut self, before: f64, after: f64) -> WidgetFlags {
+        // Blank pages also need a history entry when no strokes moved.
+        self.history.truncate(self.live_index + 1);
+        let mut entry = self.create_history_entry();
+        entry.page_resize = Some((before, after));
+        self.history.push_back(entry);
+        if self.history.len() > Self::HISTORY_MAX_LEN {
+            self.history.pop_front();
+        }
+        self.live_index = self.history.len() - 1;
+        let mut flags = WidgetFlags::default();
+        flags.hide_undo = Some(false);
+        flags.hide_redo = Some(true);
+        flags.store_modified = true;
+        flags.resize = true;
+        flags
+    }
+
+    pub(crate) fn page_height_for_history(&self, redo: bool) -> Option<f64> {
+        if redo {
+            self.history
+                .get(self.live_index + 1)?
+                .page_resize
+                .map(|(_, after)| after)
+        } else if self.can_undo() {
+            self.history[self.live_index]
+                .page_resize
+                .map(|(before, _)| before)
+        } else {
+            None
+        }
     }
 
     /// Record the current state and save it in the history.
@@ -263,7 +301,8 @@ impl StrokeStore {
             // as soon as the current state is recorded, remove the future
             self.history.truncate(self.live_index + 1);
 
-            let current = self.create_history_entry();
+            let mut current = self.create_history_entry();
+            current.page_resize = self.history[self.live_index].page_resize;
             self.history[self.live_index] = current;
         } else {
             debug!("State has not changed, no need to update history with current state.");

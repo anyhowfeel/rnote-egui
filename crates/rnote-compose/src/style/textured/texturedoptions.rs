@@ -44,7 +44,7 @@ impl Default for TexturedOptions {
 
 impl TexturedOptions {
     /// Dots dadii default, without width weight.
-    pub(super) const DOTS_RADII_DEFAULT: Vector2 = Vector2::new(1.2, 0.3);
+    pub(super) const DOTS_RADII_DEFAULT: Vector2 = Vector2::new(0.77, 0.21);
     /// Weight factor the stroke width has to the radii of the dots.
     pub(super) const STROKE_WIDTH_RADII_WEIGHT: f64 = 0.1;
     /// Minimum dots density.

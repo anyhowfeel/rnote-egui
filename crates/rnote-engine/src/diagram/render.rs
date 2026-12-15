@@ -732,8 +732,28 @@ pub fn draw_connector(
     }
     let path = trimmed_connector_path(connector, start_trim, end_trim);
 
-    // 1. Main connector curve / polyline
+    // Clip only the shaft. Each reversed inner rectangle cuts a transparent
+    // hole, including on patterned paper and in vector exports.
+    cx.save().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    if connector.label_style == LabelStyle::Cut {
+        let outer = path
+            .bounding_box()
+            .inflate(connector.stroke_width + 1., connector.stroke_width + 1.);
+        for slot in LabelPlacement::ALL {
+            if connector.label_at(slot).is_empty() {
+                continue;
+            }
+            if let Some(at) = connector.label_point_at(slot) {
+                let half = connector.label_half_size(slot);
+                let mut clip = outer.to_path(0.1);
+                let hole = Rect::new(at.x + half.x, at.y - half.y, at.x - half.x, at.y + half.y);
+                clip.extend(hole.path_elements(0.1));
+                cx.clip(clip);
+            }
+        }
+    }
     cx.stroke_styled(&path, &stroke_color, connector.stroke_width, &stroke_style);
+    cx.restore().map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
     // 2. Start & End Arrowheads
     let solid_style = StrokeStyle::new()
@@ -910,8 +930,7 @@ fn draw_connector_label(
             border_col.a = 0.35;
             cx.stroke(pill, &piet::Color::from(border_col), 1.0);
         }
-        LabelStyle::Cut => cx.fill(RoundedRect::from_rect(box_rect, 4.0), &background),
-        LabelStyle::Plain => {}
+        LabelStyle::Cut | LabelStyle::Plain => {}
     }
 
     cx.draw_text(&layout, text_origin);

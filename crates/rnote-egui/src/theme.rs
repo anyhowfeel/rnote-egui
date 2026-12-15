@@ -111,6 +111,37 @@ pub fn set_color_scheme(ctx: &Context, scheme: ColorScheme) {
     });
 }
 
+/// Applies `scheme` every frame, wherever it was changed, and swaps the window icon whenever
+/// the resolved theme flips (including system theme changes).
+pub fn sync(ctx: &Context, scheme: ColorScheme) {
+    set_color_scheme(ctx, scheme);
+    let theme = ctx.theme();
+    let id = egui::Id::unique("window-icon-theme");
+    if ctx.data(|d| d.get_temp::<Theme>(id)) != Some(theme) {
+        ctx.data_mut(|d| d.insert_temp(id, theme));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(
+            window_icon(theme),
+        ))));
+    }
+}
+
+pub fn window_icon(theme: Theme) -> egui::IconData {
+    let png: &[u8] = match theme {
+        Theme::Light => include_bytes!("../data/icons/rnote-256.png"),
+        Theme::Dark => include_bytes!("../data/icons/rnote-dark-256.png"),
+    };
+    eframe::icon_data::from_png_bytes(png).expect("the bundled icons are valid pngs")
+}
+
+/// The app logo matching the current theme.
+pub fn logo_icon(ui: &Ui) -> &'static str {
+    if ui.visuals().dark_mode {
+        "rnote-dark"
+    } else {
+        "rnote"
+    }
+}
+
 /// `alpha(currentColor, a)` over the window background, as Adwaita tints buttons.
 fn current_color(p: &Palette, alpha: f32) -> Color32 {
     p.fg.gamma_multiply(alpha)
