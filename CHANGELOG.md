@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.1 - Unreleased
+## 0.15.1 - 2026-12-16
 
 - Annotate PDFs on fixed pages, insert blank pages, duplicate pages and delete pages.
 - Draw dashed and dotted strokes, use a textured pencil and choose whether overlapping highlights darken.
@@ -24,3 +24,4 @@
 - Hardened file import (size caps, SVG local-file reads blocked, workspace path traversal) and remote data validation.
 - Every peer operation is validated and rate-limited before it touches the document.
 - Executables opened from the workspace browser ask for confirmation.
+
