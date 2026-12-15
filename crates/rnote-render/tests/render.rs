@@ -118,7 +118,8 @@ fn raster_svg_tree_region_clipped_layers_match_resvg() {
         let crop = rasterize_svg_tree_region(&tree, scale, x, y, w, h).unwrap();
         let mut reference = tiny_skia::Pixmap::new(crop.width, crop.height).unwrap();
         let s = scale as f32;
-        let ts = tiny_skia::Transform::from_scale(s, s).post_translate(-x as f32 * s, -y as f32 * s);
+        let ts =
+            tiny_skia::Transform::from_scale(s, s).post_translate(-x as f32 * s, -y as f32 * s);
         resvg::render(&tree, ts, &mut reference.as_mut());
         for (a, b) in crop.data.iter().zip(reference.data()) {
             worst = worst.max(a.abs_diff(*b));

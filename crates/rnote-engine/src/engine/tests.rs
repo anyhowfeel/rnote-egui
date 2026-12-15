@@ -599,11 +599,21 @@ fn visible_pdf_pages_never_stay_blank() {
     let mut engine = Engine::default();
     let mut rx = engine.take_engine_tasks_rx().unwrap();
     let _ = engine.camera_set_size(Vector2::new(1600., 1100.));
-    engine.config.write().import_prefs.pdf_import_prefs.adjust_document = true;
+    engine
+        .config
+        .write()
+        .import_prefs
+        .pdf_import_prefs
+        .adjust_document = true;
     let bytes = std::fs::read("../../misc/screenshots-pages/example-lorem-ispum.pdf").unwrap();
-    let pages = futures::executor::block_on(engine.generate_pdf_pages_from_bytes(bytes, Vector2::ZERO, None, None))
-        .unwrap()
-        .unwrap();
+    let pages = futures::executor::block_on(engine.generate_pdf_pages_from_bytes(
+        bytes,
+        Vector2::ZERO,
+        None,
+        None,
+    ))
+    .unwrap()
+    .unwrap();
     let _ = engine.import_generated_content(pages, true);
     let settle = |engine: &mut Engine, rx: &mut super::EngineTaskReceiver, step: &str| {
         if !step.starts_with("app") {
@@ -616,18 +626,38 @@ fn visible_pdf_pages_never_stay_blank() {
             }
             let viewport = engine.camera.viewport();
             let keys: Vec<_> = engine.store.stroke_keys_unordered();
-            let busy = keys.iter().any(|k| engine.store.render_comp_state(*k) == Some(RenderCompState::BusyRenderingInTask));
+            let busy = keys.iter().any(|k| {
+                engine.store.render_comp_state(*k) == Some(RenderCompState::BusyRenderingInTask)
+            });
             let blank: Vec<_> = keys
                 .iter()
-                .filter(|k| engine.store.get_stroke_ref(**k).is_some_and(|s| p2d::bounding_volume::BoundingVolume::intersects(&s.bounds(), &viewport)))
+                .filter(|k| {
+                    engine.store.get_stroke_ref(**k).is_some_and(|s| {
+                        p2d::bounding_volume::BoundingVolume::intersects(&s.bounds(), &viewport)
+                    })
+                })
                 .filter(|k| !engine.store.holds_images(**k))
                 .map(|k| format!("{k:?} {:?}", engine.store.render_comp_state(*k)))
                 .collect();
             if blank.is_empty() && !busy {
-                let visible = keys.iter().filter(|k| engine.store.get_stroke_ref(**k).is_some_and(|s| p2d::bounding_volume::BoundingVolume::intersects(&s.bounds(), &viewport))).count();
+                let visible = keys
+                    .iter()
+                    .filter(|k| {
+                        engine.store.get_stroke_ref(**k).is_some_and(|s| {
+                            p2d::bounding_volume::BoundingVolume::intersects(&s.bounds(), &viewport)
+                        })
+                    })
+                    .count();
                 let frame = engine.render_frame(Aabb::new(Vector2::ZERO, engine.camera.size()));
-                let textures = frame.commands.iter().filter(|c| matches!(c, Command::Texture { .. })).count();
-                assert!(textures >= visible, "{step}: {visible} visible pages but {textures} textures in the frame");
+                let textures = frame
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(c, Command::Texture { .. }))
+                    .count();
+                assert!(
+                    textures >= visible,
+                    "{step}: {visible} visible pages but {textures} textures in the frame"
+                );
                 return;
             }
             if std::time::Instant::now() > deadline {
@@ -640,7 +670,20 @@ fn visible_pdf_pages_never_stay_blank() {
     let zoom_to = |engine: &mut Engine, zoom: f64| {
         let _ = engine.handle_engine_task(EngineTask::Zoom(zoom));
     };
-    for (i, (zoom, y)) in [(1.0, 1500.), (1.0, 3500.), (0.5, 0.), (2.0, 2000.), (4.0, 6000.), (1.0, 0.), (0.3, 0.), (6.0, 9000.), (1.0, 1000.)].into_iter().enumerate() {
+    for (i, (zoom, y)) in [
+        (1.0, 1500.),
+        (1.0, 3500.),
+        (0.5, 0.),
+        (2.0, 2000.),
+        (4.0, 6000.),
+        (1.0, 0.),
+        (0.3, 0.),
+        (6.0, 9000.),
+        (1.0, 1000.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         zoom_to(&mut engine, zoom);
         // Scroll in many small steps, letting some renders land in between, like a real drag.
         for s in 0..30 {
@@ -658,25 +701,30 @@ fn visible_pdf_pages_never_stay_blank() {
     // Renders are only requested the way rnote-egui's EngineDocument does, once per frame.
     let _ = engine.set_scale_factor(1.5);
     let mut rendered = engine.camera.viewport();
-    let mut frame = |engine: &mut Engine, rx: &mut super::EngineTaskReceiver, flags: super::WidgetFlags| {
-        let mut flags = flags;
-        while let Ok(task) = rx.0.try_recv() {
-            flags |= engine.handle_engine_task(task).0;
-        }
-        if flags.zoomed {
-            rendered = engine.camera.viewport();
-        }
-        let viewport = engine.camera.viewport();
-        use p2d::bounding_volume::BoundingVolume;
-        use rnote_compose::ext::AabbExt;
-        let covered = rendered
-            .extend_by(rendered.extents() * crate::store::render_comp::VIEWPORT_EXTENTS_MARGIN_FACTOR * 0.8)
-            .contains(&viewport);
-        if !covered {
-            rendered = viewport;
-            let _ = engine.update_content_rendering_current_viewport();
-        }
-    };
+    let mut frame =
+        |engine: &mut Engine, rx: &mut super::EngineTaskReceiver, flags: super::WidgetFlags| {
+            let mut flags = flags;
+            while let Ok(task) = rx.0.try_recv() {
+                flags |= engine.handle_engine_task(task).0;
+            }
+            if flags.zoomed {
+                rendered = engine.camera.viewport();
+            }
+            let viewport = engine.camera.viewport();
+            use p2d::bounding_volume::BoundingVolume;
+            use rnote_compose::ext::AabbExt;
+            let covered = rendered
+                .extend_by(
+                    rendered.extents()
+                        * crate::store::render_comp::VIEWPORT_EXTENTS_MARGIN_FACTOR
+                        * 0.8,
+                )
+                .contains(&viewport);
+            if !covered {
+                rendered = viewport;
+                let _ = engine.update_content_rendering_current_viewport();
+            }
+        };
     let bottom = engine.document.bounds().maxs.y;
     for (burst, zooms) in [
         vec![1.2, 1.5, 2.0, 2.6, 3.4, 4.5, 6.0],
@@ -690,24 +738,34 @@ fn visible_pdf_pages_never_stay_blank() {
         for zoom in zooms {
             let mut flags = engine.zoom_w_timeout(zoom);
             let total = engine.camera.total_zoom();
-            flags |= engine.camera_set_offset_expand(Vector2::new(0., bottom * total - engine.camera.size().y));
+            flags |= engine.camera_set_offset_expand(Vector2::new(
+                0.,
+                bottom * total - engine.camera.size().y,
+            ));
             for _ in 0..4 {
                 frame(&mut engine, &mut rx, flags);
                 flags = Default::default();
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
         }
-        let until = std::time::Instant::now() + super::Camera::ZOOM_TIMEOUT + std::time::Duration::from_millis(300);
+        let until = std::time::Instant::now()
+            + super::Camera::ZOOM_TIMEOUT
+            + std::time::Duration::from_millis(300);
         while std::time::Instant::now() < until {
             frame(&mut engine, &mut rx, Default::default());
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        settle(&mut engine, &mut rx, &format!("app burst {burst} at the bottom"));
+        settle(
+            &mut engine,
+            &mut rx,
+            &format!("app burst {burst} at the bottom"),
+        );
     }
     // Scroll back to the top zoomed out, frame by frame.
     let start = engine.camera.offset().y;
     for s in 0..=40 {
-        let flags = engine.camera_set_offset_expand(Vector2::new(0., start * (1. - s as f64 / 40.)));
+        let flags =
+            engine.camera_set_offset_expand(Vector2::new(0., start * (1. - s as f64 / 40.)));
         frame(&mut engine, &mut rx, flags);
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
