@@ -58,6 +58,34 @@ impl std::fmt::Debug for Identity {
 }
 
 impl Identity {
+    /// Keep a saved device's peer ID stable across restarts for the same host.
+    /// Authorization always uses the complete authenticated key.
+    pub fn peer_id_for(&self, host: &[u8; 32]) -> crate::PeerId {
+        let hash = Blake2s256::new_with_prefix(b"rnote-collab peer id v1")
+            .chain_update(self.public)
+            .chain_update(host)
+            .finalize();
+        crate::PeerId(u64::from_be_bytes(hash[..8].try_into().unwrap()).max(1))
+    }
+
+    /// Restore a device identity from a protected credential store.
+    pub fn restore(private: Zeroizing<Vec<u8>>) -> Result<Self> {
+        let bytes: &[u8; 32] = private
+            .as_slice()
+            .try_into()
+            .map_err(|_| CollabError::HandshakeFailed("invalid device key".into()))?;
+        if bytes.iter().all(|b| *b == 0) {
+            return Err(CollabError::HandshakeFailed("empty device key".into()));
+        }
+        let public =
+            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(*bytes).to_bytes();
+        Ok(Self { private, public })
+    }
+
+    pub fn secret_for_storage(&self) -> &[u8] {
+        &self.private
+    }
+
     pub fn generate() -> Result<Self> {
         let kp = Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?;
         let public = <[u8; 32]>::try_from(kp.public.as_slice())
@@ -67,6 +95,12 @@ impl Identity {
             public,
         })
     }
+}
+
+/// Full public key in the same canonical representation used by invites.
+pub fn device_code(public: &[u8; 32]) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(public)
 }
 
 fn builder<'a>(private: &'a [u8], prologue: &'a [u8]) -> Result<Builder<'a>> {

@@ -123,6 +123,7 @@ pub enum ApprovalChoice {
 /// A guest that holds a valid invite and waits for the host's decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApproval {
+    pub device: String,
     pub id: u64,
     pub name: String,
     pub sas: String,
@@ -140,7 +141,12 @@ pub struct ApprovalQueue {
 impl ApprovalQueue {
     /// Queues a request with a display-safe name. Returns `false` (and drops it) when the queue
     /// is full or the id is already queued.
+    #[cfg(test)]
     pub fn push(&mut self, id: u64, name: &str, sas: String) -> bool {
+        self.push_device(id, name, sas, String::new())
+    }
+
+    pub fn push_device(&mut self, id: u64, name: &str, sas: String, device: String) -> bool {
         if self.pending.len() >= MAX_PENDING_APPROVALS || self.pending.iter().any(|r| r.id == id) {
             return false;
         }
@@ -156,7 +162,12 @@ impl ApprovalQueue {
         } else {
             name
         };
-        self.pending.push_back(PendingApproval { id, name, sas });
+        self.pending.push_back(PendingApproval {
+            id,
+            name,
+            sas,
+            device,
+        });
         true
     }
 
@@ -194,6 +205,11 @@ pub enum CollabTab {
 /// Complete UI state for the collaboration headerbar button, modal dialog, and presence overlay.
 #[derive(Debug, Clone)]
 pub struct CollabUiState {
+    pub advertise_lan: bool,
+    pub device: Option<String>,
+    pub device_busy: bool,
+    pub host_pin: String,
+    pub approved_devices: Vec<(PeerId, String)>,
     pub open: bool,
     pub active_tab: CollabTab,
     pub status: CollabConnectionStatus,
@@ -226,6 +242,11 @@ impl Default for CollabUiState {
     fn default() -> Self {
         Self {
             open: false,
+            advertise_lan: false,
+            device: None,
+            device_busy: false,
+            host_pin: String::new(),
+            approved_devices: Vec::new(),
             active_tab: CollabTab::Share,
             status: CollabConnectionStatus::Disconnected,
             display_name: random_display_name(),
@@ -298,6 +319,10 @@ impl CollabUiState {
 /// Actions emitted by [`draw_collab_dialog`] for the application controller to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollabUiAction {
+    ResetAccess,
+    LoadDevice,
+    ForgetDevice,
+    UseTemporaryKey,
     StartHost {
         display_name: String,
         color: [u8; 4],
@@ -615,6 +640,8 @@ fn draw_join_approval(ctx: &Context, state: &mut CollabUiState) -> Option<Collab
         ui.heading(RichText::new("Allow to join?").strong());
         ui.add_space(6.0);
         ui.label(RichText::new(&request.name).strong().size(16.0));
+        ui.label("Guest public key");
+        ui.monospace(&request.device);
         ui.label(
             RichText::new("has a valid invite and wants to join this document.").color(p.fg_muted),
         );
@@ -792,12 +819,70 @@ fn draw_disconnected_view(
     state: &mut CollabUiState,
     actions: &mut Vec<CollabUiAction>,
 ) {
+    if state.device_busy {
+        ui.spinner();
+        ui.label("Waiting for the system credential store…");
+        return;
+    }
     draw_segmented_tabs(ui, &mut state.active_tab);
+    if state.active_tab == CollabTab::Join && !state.host_pin.trim().is_empty() {
+        ui.small("Host key required · change under Device identity and privacy");
+    }
     ui.add_space(10.0);
 
+    ui.collapsing("Device identity and privacy", |ui| {
+        if let Some(code) = &state.device {
+            ui.label("My public key · compare privately with your peer");
+            ui.monospace(code);
+            ui.horizontal(|ui| {
+                if ui.button("Copy public key").clicked() { ui.ctx().copy_text(code.clone()); }
+                if ui.button("Use temporary keys").clicked() { actions.push(CollabUiAction::UseTemporaryKey); }
+            });
+            ui.collapsing("Show public QR code", |ui| draw_device_qr(ui, code));
+            ui.collapsing("Remove saved identity", |ui| {
+                ui.label("Deleting this device key is permanent. Share your new public key with your contacts.");
+                if ui.button("Delete key from credential store").clicked() { actions.push(CollabUiAction::ForgetDevice); }
+            });
+        } else {
+            ui.label("Temporary keys by default. A saved key lets others recognize this device across sessions.");
+            if ui.button("Load or create key in system credential store").clicked() {
+                actions.push(CollabUiAction::LoadDevice);
+            }
+        }
+        if state.active_tab == CollabTab::Share {
+            ui.checkbox(&mut state.advertise_lan, "Advertise this session on the local network");
+            if state.advertise_lan { ui.small("Local devices can see your name, session, port and participant count."); }
+        } else {
+            ui.label("Require this host public key across sessions");
+            ui.add(egui::TextEdit::singleline(&mut state.host_pin).hint_text("Optional · paste a separately verified public key"));
+            ui.small("Check this with the host outside Rnote. Clear to allow other hosts.");
+        }
+    });
     match state.active_tab {
         CollabTab::Share => draw_share_tab(ui, state, actions),
         CollabTab::Join => draw_join_tab(ui, state, actions),
+    }
+}
+
+fn draw_device_qr(ui: &mut Ui, code: &str) {
+    let Ok(qr) = qrcode::QrCode::new(code) else {
+        return;
+    };
+    let step = 4.0;
+    let size = (qr.width() + 8) as f32 * step;
+    let (area, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    ui.painter().rect_filled(area, 0.0, Color32::WHITE);
+    for y in 0..qr.width() {
+        for x in 0..qr.width() {
+            if qr[(x, y)] == qrcode::Color::Dark {
+                let min = area.min + vec2((x + 4) as f32, (y + 4) as f32) * step;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(min, vec2(step, step)),
+                    0.0,
+                    Color32::BLACK,
+                );
+            }
+        }
     }
 }
 
@@ -1335,13 +1420,30 @@ fn draw_active_session_view(
                     actions.push(CollabUiAction::NewInvite);
                 }
                 if ui
-                    .add_enabled(live || state.approvals.current().is_some(), egui::Button::new("Revoke all"))
+                    .add_enabled(live || state.approvals.current().is_some(), egui::Button::new("Revoke invite"))
                     .clicked()
                 {
                     actions.push(CollabUiAction::RevokeInvites);
                 }
             });
             ui.collapsing("Invite options", |ui| draw_invite_options(ui, state));
+            ui.collapsing("Approved devices", |ui| {
+                ui.label("Revoking an invite leaves approved devices connected. Remove a key to block reconnection for this session, even while offline.");
+                egui::ScrollArea::vertical().id_salt("approved-devices").max_height(155.0).show(ui, |ui| {
+                for (id, code) in &state.approved_devices {
+                    ui.small(format!("Peer {id}"));
+                    ui.monospace(code);
+                    if ui.push_id(id.as_u64(), |ui| ui.button("Remove device")).inner.clicked() {
+                        actions.push(CollabUiAction::KickPeer(*id));
+                    }
+                }
+                });
+                ui.separator();
+                ui.label("Reset disconnects everyone and starts a private session with a fresh temporary host key. Recheck pins. The saved key remains in the credential store.");
+                if ui.button("Reset access and start fresh").clicked() {
+                    actions.push(CollabUiAction::ResetAccess);
+                }
+            });
             ui.label(
                 RichText::new("Share only with people you trust. Anyone with this code can ask to join; you approve each guest.")
                     .small()
@@ -1511,7 +1613,11 @@ fn draw_remote_peer_row(
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::new(1.0, p.borders))
                     .min_size(vec2(44.0, 24.0));
-                if ui.add(kick).on_hover_text("Disconnect peer").clicked() {
+                if ui
+                    .add(kick)
+                    .on_hover_text("Disconnect and block this device key for the session")
+                    .clicked()
+                {
                     actions.push(CollabUiAction::KickPeer(peer.id));
                 }
             }

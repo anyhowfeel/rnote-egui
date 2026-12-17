@@ -17,14 +17,14 @@ homepage = "https://github.com/anyhowfeel/rnote-egui"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anyhowfeel/rnote-egui"
 rust-version = "1.96"
-version = "0.15.1"
+version = "0.15.2"
 
 [workspace.dependencies]
-rnote-compose = { version = "0.15.1", path = "crates/rnote-compose" }
-rnote-engine = { version = "0.15.1", path = "crates/rnote-engine" }
-rnote-frame = { version = "0.15.1", path = "crates/rnote-frame" }
-rnote-render = { version = "0.15.1", path = "crates/rnote-render" }
-rnote-collab = { version = "0.15.1", path = "crates/rnote-collab" }
+rnote-compose = { version = "0.15.2", path = "crates/rnote-compose" }
+rnote-engine = { version = "0.15.2", path = "crates/rnote-engine" }
+rnote-frame = { version = "0.15.2", path = "crates/rnote-frame" }
+rnote-render = { version = "0.15.2", path = "crates/rnote-render" }
+rnote-collab = { version = "0.15.2", path = "crates/rnote-collab" }
 
 anyhow = "1.0"
 approx = "0.5.1"

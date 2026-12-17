@@ -387,3 +387,41 @@ fn resume_replaces_a_connection_the_host_has_not_noticed_dropping() {
     assert!(second.is_running());
     assert_eq!(host.connected_peers().len(), 1);
 }
+
+#[test]
+fn restored_identity_and_offline_revocation() {
+    use rnote_collab::secure::device_code;
+    let original = Identity::generate().unwrap();
+    let restored = Identity::restore(original.secret_for_storage().to_vec().into()).unwrap();
+    assert_eq!(original.public, restored.public);
+    assert_eq!(
+        original.peer_id_for(&[1; 32]),
+        restored.peer_id_for(&[1; 32])
+    );
+    assert_ne!(
+        original.peer_id_for(&[1; 32]),
+        restored.peer_id_for(&[2; 32])
+    );
+    assert!(Identity::restore(vec![0; 32].into()).is_err());
+    assert!(Identity::restore(vec![1; 31].into()).is_err());
+    let (host, code) = host(SINGLE_USE, true);
+    let mut cfg = guest(321);
+    cfg.identity = Some(original.clone());
+    let (joined, request) = join_decided(&host, &code, cfg, JoinDecision::AllowReadOnly);
+    let guest_session = joined.unwrap();
+    assert_eq!(request.device, device_code(&original.public));
+    guest_session.stop();
+    assert!(wait_until(Duration::from_secs(3), || host
+        .connected_peers()
+        .is_empty()));
+    host.revoke_invites().unwrap();
+    assert_eq!(
+        host.approved_devices().unwrap(),
+        vec![(PeerId(321), request.device)]
+    );
+    host.kick_peer(PeerId(321), "removed offline").unwrap();
+    assert!(host.approved_devices().unwrap().is_empty());
+    let mut cfg = guest(321);
+    cfg.identity = Some(restored);
+    assert!(P2pSession::join(&code, cfg).is_err());
+}

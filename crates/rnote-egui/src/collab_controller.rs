@@ -72,6 +72,8 @@ struct EphemeralLaser {
 }
 
 pub struct CollabController {
+    device_job: Option<crate::job::Job<Option<Identity>>>,
+    device: Option<Identity>,
     pub ui: CollabUiState,
     session: Option<P2pSession>,
     pending_join: Option<PendingJoin>,
@@ -96,6 +98,8 @@ impl Default for CollabController {
     fn default() -> Self {
         Self {
             ui: CollabUiState::default(),
+            device_job: None,
+            device: None,
             session: None,
             pending_join: None,
             resume: None,
@@ -135,7 +139,41 @@ impl CollabController {
         let mut flags = WidgetFlags::default();
         let mut engine = engine;
         for action in actions {
+            if self.device_job.is_some() {
+                continue;
+            }
             match action {
+                CollabUiAction::ResetAccess => {
+                    if self.ui.is_hosting()
+                        && let Some(eng) = engine.as_deref_mut()
+                    {
+                        self.device = None;
+                        self.ui.device = None;
+                        self.ui.advertise_lan = false;
+                        self.ui.single_use = true;
+                        self.ui.invite_ttl = Default::default();
+                        eng.set_collab_change_feed(false);
+                        self.start_host(
+                            eng,
+                            self.ui.display_name.clone(),
+                            self.ui.color,
+                            0,
+                            self.ui.read_only,
+                        );
+                    }
+                }
+                CollabUiAction::LoadDevice
+                | CollabUiAction::ForgetDevice
+                | CollabUiAction::UseTemporaryKey => {
+                    if self.session.is_some() || self.pending_join.is_some() {
+                        continue;
+                    }
+                    self.ui.device_busy = true;
+                    self.device_job = Some(crate::job::spawn(ctx, move || match action {
+                        CollabUiAction::UseTemporaryKey => Ok(None),
+                        _ => saved_device(matches!(action, CollabUiAction::ForgetDevice)),
+                    }));
+                }
                 CollabUiAction::StartHost {
                     display_name,
                     color,
@@ -263,14 +301,18 @@ impl CollabController {
             peer_name: display_name,
             peer_color: color,
             allow_guests_edit: !read_only,
-            enable_lan_discovery: true,
+            enable_lan_discovery: self.ui.advertise_lan,
             invite: self.invite_policy(),
             require_approval: true,
             ..HostConfig::default()
         };
         self.resume = None;
 
-        match P2pSession::host(cfg, doc_state) {
+        let hosted = match self.device.clone() {
+            Some(key) => P2pSession::host_with_identity(cfg, doc_state, key),
+            None => P2pSession::host(cfg, doc_state),
+        };
+        match hosted {
             Ok((session, share_code)) => {
                 let code_str = share_code.encode();
                 let addr_str = session.local_addr().to_string();
@@ -309,6 +351,10 @@ impl CollabController {
             }
         };
 
+        if !self.ui.host_pin.trim().is_empty() && self.ui.host_pin.trim() != share_code.host_key {
+            self.ui.status = CollabConnectionStatus::Error("Host key differs from the saved pin. Verify the key with the host before connecting.".into());
+            return WidgetFlags::default();
+        }
         let host_label = format!("{}:{}", share_code.host, share_code.port);
         let resume = self
             .resume
@@ -318,8 +364,16 @@ impl CollabController {
         let cfg = JoinConfig {
             peer_name: display_name,
             peer_color: color,
-            peer_id: resume.map(|r| r.peer_id),
-            identity: resume.map(|r| r.identity.clone()),
+            peer_id: resume.map(|r| r.peer_id).or_else(|| {
+                Some(
+                    self.device
+                        .as_ref()?
+                        .peer_id_for(&share_code.host_key_bytes().ok()?),
+                )
+            }),
+            identity: resume
+                .map(|r| r.identity.clone())
+                .or_else(|| self.device.clone()),
             sas_tx: Some(sas_tx),
             ..JoinConfig::default()
         };
@@ -397,6 +451,7 @@ impl CollabController {
         self.ephemeral_lasers.clear();
         self.ui.status = CollabConnectionStatus::Disconnected;
         self.ui.peers.clear();
+        self.ui.approved_devices.clear();
         self.ui.local_peer_id = None;
         self.ui.following_peer_id = None;
         self.ui.approvals.clear();
@@ -405,6 +460,24 @@ impl CollabController {
     }
 
     pub fn tick(&mut self, engine: &mut Engine) -> WidgetFlags {
+        if let Some(result) = self.device_job.as_ref().and_then(|job| job.poll()) {
+            self.device_job = None;
+            self.ui.device_busy = false;
+            match result {
+                Ok(device) => {
+                    self.resume = None;
+                    self.ui.device = device
+                        .as_ref()
+                        .map(|d| rnote_collab::secure::device_code(&d.public));
+                    self.device = device;
+                    self.ui.status = CollabConnectionStatus::Disconnected;
+                }
+                Err(e) => {
+                    self.ui.status =
+                        CollabConnectionStatus::Error(format!("Device key unavailable: {e}"))
+                }
+            }
+        }
         let mut flags = self.finish_join(engine);
 
         let Some(session) = self.session.as_ref() else {
@@ -430,11 +503,12 @@ impl CollabController {
                     peer_list_dirty = true;
                 }
                 SessionEvent::JoinRequested(request) => {
-                    if !self
-                        .ui
-                        .approvals
-                        .push(request.id, &request.name, request.sas)
-                    {
+                    if !self.ui.approvals.push_device(
+                        request.id,
+                        &request.name,
+                        request.sas,
+                        request.device,
+                    ) {
                         if let Some(session) = &self.session {
                             warn_on_err(
                                 "deny join",
@@ -459,6 +533,9 @@ impl CollabController {
             && let Some(session) = &self.session
         {
             let status = session.invite_status();
+            if self.ui.open {
+                self.ui.approved_devices = session.approved_devices().unwrap_or_default();
+            }
             self.ui.invite_live = status.is_some();
             self.ui.invite_remaining_secs = status.and_then(|s| s.remaining).map(|d| d.as_secs());
         }
@@ -1412,6 +1489,59 @@ fn sanitize_peer_text(text: &str, max_chars: usize, fallback: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mismatched_pin_blocks_before_connect() {
+        let mut controller = CollabController::default();
+        assert!(!controller.ui.advertise_lan);
+        assert!(controller.device.is_none());
+        controller.ui.host_pin = rnote_collab::secure::device_code(&[2; 32]);
+        let code = ShareCode::new(
+            "127.0.0.1",
+            48210,
+            "ABCDEFGHIJKLMNOPQRSTUVWXY2",
+            [1; 32],
+            None,
+        );
+        let _ = controller.join_session(&code.encode(), "Guest".into(), [1; 4]);
+        assert!(controller.pending_join.is_none());
+        assert!(
+            matches!(controller.ui.status, CollabConnectionStatus::Error(ref reason) if reason.contains("saved pin"))
+        );
+    }
+
+    #[test]
+    fn reset_replaces_key_and_invite() {
+        let mut controller = CollabController::default();
+        let mut engine = Engine::default();
+        controller.device = Some(Identity::generate().unwrap());
+        controller.start_host(&mut engine, "host".into(), [1; 4], 0, false);
+        let old = controller.session.as_ref().unwrap().share_code().clone();
+        let _ = controller.handle_actions(
+            &egui::Context::default(),
+            vec![CollabUiAction::ResetAccess],
+            Some(&mut engine),
+        );
+        let session = controller.session.as_ref().unwrap();
+        assert_ne!(session.share_code().host_key, old.host_key);
+        assert_ne!(session.share_code().token, old.token);
+        assert!(session.approved_devices().unwrap().is_empty());
+        assert!(controller.device.is_none());
+        controller.stop_session();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses a disposable Windows Credential Manager entry"]
+    fn windows_device_store_round_trip() {
+        let entry = keyring::Entry::new("rnote-egui.test", &PeerId::random().to_string()).unwrap();
+        assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+        let created = access_device(&entry, false).unwrap().unwrap();
+        let restored = access_device(&entry, false).unwrap().unwrap();
+        access_device(&entry, true).unwrap();
+        assert!(matches!(entry.get_secret(), Err(keyring::Error::NoEntry)));
+        assert_eq!(created.public, restored.public);
+    }
+
     fn id(seq: u64) -> CollabStrokeId {
         CollabStrokeId {
             origin: PeerId(1),
@@ -1588,4 +1718,33 @@ mod tests {
             StrokeLayer::UserLayer(MAX_USER_LAYER)
         ));
     }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn saved_device(delete: bool) -> anyhow::Result<Option<Identity>> {
+    let entry = keyring::Entry::new("rnote-egui.collaboration", "device-v1")?;
+    access_device(&entry, delete)
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn access_device(entry: &keyring::Entry, delete: bool) -> anyhow::Result<Option<Identity>> {
+    if delete {
+        entry.delete_credential()?;
+        return Ok(None);
+    }
+    let bytes = match entry.get_secret() {
+        Ok(bytes) => bytes,
+        Err(keyring::Error::NoEntry) => {
+            let device = Identity::generate()?;
+            entry.set_secret(device.secret_for_storage())?;
+            entry.get_secret()?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(Identity::restore(bytes.into())?))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn saved_device(_: bool) -> anyhow::Result<Option<Identity>> {
+    anyhow::bail!("System credential storage unavailable on this platform")
 }

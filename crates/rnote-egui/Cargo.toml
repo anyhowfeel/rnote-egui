@@ -9,6 +9,9 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+chacha20poly1305 = "0.11"
+zeroize = "1"
+qrcode = { version = "0.14", default-features = false }
 rnote-collab = { workspace = true }
 rnote-compose = { workspace = true }
 rnote-engine = { workspace = true }
@@ -53,7 +56,14 @@ trash = "5.2"
 [dev-dependencies]
 usvg = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

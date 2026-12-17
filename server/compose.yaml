@@ -1,0 +1,29 @@
+services:
+  workspace:
+    image: rnote-workspace:0.1.0
+    build: .
+    user: "65532:65532"
+    environment:
+      RNOTE_TOKEN_FILE: /run/secrets/workspace_token
+    ports:
+      - "127.0.0.1:8787:8787"
+    secrets:
+      - workspace_token
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1536m
+    cpus: 2
+    pids_limit: 32
+    restart: unless-stopped
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"
+volumes:
+  data:
+secrets:
+  workspace_token:
+    file: ${RNOTE_TOKEN_PATH:?Set RNOTE_TOKEN_PATH to the access token file}

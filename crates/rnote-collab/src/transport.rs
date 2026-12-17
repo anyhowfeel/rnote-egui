@@ -213,6 +213,7 @@ pub enum JoinDecision {
 /// A guest that holds a valid invite and waits for the host's decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinRequest {
+    pub device: String,
     pub id: u64,
     pub name: String,
     /// Short authentication string; must equal the one on the guest's screen.
@@ -342,6 +343,14 @@ impl P2pSession {
     ///
     /// Returns the running `P2pSession` and its `ShareCode` to share with collaborators.
     pub fn host(config: HostConfig, initial_state: CollabDocState) -> Result<(Self, ShareCode)> {
+        Self::host_with_identity(config, initial_state, HostKeys::generate()?)
+    }
+
+    pub fn host_with_identity(
+        config: HostConfig,
+        initial_state: CollabDocState,
+        identity: Identity,
+    ) -> Result<(Self, ShareCode)> {
         let listener = TcpListener::bind(&config.bind_addr)?;
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
@@ -356,7 +365,7 @@ impl P2pSession {
             Some(t) => t,
             None => generate_room_token(),
         };
-        let keys = Arc::new(HostKeys::generate()?);
+        let keys = Arc::new(identity);
         let limiter = Limiter::new(
             MAX_CONNECTIONS,
             MAX_PREAUTH_CONNECTIONS,
@@ -839,7 +848,17 @@ impl P2pSession {
         self.send_wire_message(WireMessage::SyncRequest(vc))
     }
 
-    /// Kicks a connected peer and bans its static key and peer id for the session (host-only).
+    /// Includes disconnected guests that still have permission to reconnect.
+    pub fn approved_devices(&self) -> Result<Vec<(PeerId, String)>> {
+        let (_, gate) = self.host_parts()?;
+        Ok(lock(gate)
+            .approved
+            .iter()
+            .map(|(key, a)| (a.peer_id, crate::secure::device_code(key)))
+            .collect())
+    }
+
+    /// Removes active or offline approval and bans this key and peer id for the session.
     /// The address is not banned, so others behind the same NAT are unaffected.
     pub fn kick_peer(&self, peer_id: PeerId, reason: impl Into<String>) -> Result<()> {
         let (client_senders, gate) = self.host_parts()?;
@@ -852,12 +871,15 @@ impl P2pSession {
                 .filter(|(_, a)| a.peer_id == peer_id)
                 .map(|(k, _)| *k)
                 .collect();
-            gate.banned_keys.extend(keys);
-        }
-        if let Some(tx) = lock(client_senders).remove(&peer_id) {
-            let _ = tx.send(WireMessage::Kick {
-                reason: reason.into(),
-            });
+            for key in keys {
+                gate.approved.remove(&key);
+                gate.banned_keys.insert(key);
+            }
+            if let Some(tx) = lock(client_senders).remove(&peer_id) {
+                let _ = tx.send(WireMessage::Kick {
+                    reason: reason.into(),
+                });
+            }
         }
         Ok(())
     }
@@ -887,6 +909,7 @@ impl P2pSession {
         let (_, gate) = self.host_parts()?;
         let mut gate = lock(gate);
         gate.invite = None;
+        gate.revocation_epoch = gate.revocation_epoch.wrapping_add(1);
         for (_, tx) in std::mem::take(&mut gate.pending) {
             let _ = tx.send(JoinDecision::Deny);
         }
@@ -1030,8 +1053,10 @@ fn handle_host_client(
 
     // A key approved earlier resumes without an invite or a new approval; anything else needs
     // an invite (burned here) and, if required, the host's decision.
+    let epoch;
     let resumed = {
         let mut gate = lock(&gate);
+        epoch = gate.revocation_epoch;
         if gate.banned_keys.contains(&key) {
             drop(gate);
             refuse(&mut writer, "banned from this session");
@@ -1062,6 +1087,7 @@ fn handle_host_client(
     }
     if !resumed && approval.required {
         let request = JoinRequest {
+            device: crate::secure::device_code(&key),
             id: 0,
             name: peer_info.name.clone(),
             sas: transport.sas().to_string(),
@@ -1073,6 +1099,7 @@ fn handle_host_client(
             &running,
             request,
             approval.timeout,
+            epoch,
         ) {
             Ok(JoinDecision::Allow) => {}
             Ok(JoinDecision::AllowReadOnly) => peer_info.read_only = true,
@@ -1090,16 +1117,21 @@ fn handle_host_client(
     slot.authenticated();
 
     // Admission and registration under one lock so concurrent Hellos cannot share a peer id.
+    let (tx, rx) = mpsc::channel::<WireMessage>();
     let generation;
     let admission = {
         let mut gate = lock(&gate);
         let mut p_guard = lock(&peers);
         generation = gate.next();
-        if gate.banned_keys.contains(&key) || gate.banned_ids.contains(&peer_id) {
+        if !running.load(Ordering::Acquire) || (!resumed && epoch != gate.revocation_epoch) {
+            Err("invitation revoked")
+        } else if gate.banned_keys.contains(&key) || gate.banned_ids.contains(&peer_id) {
             Err("banned from this session")
         } else if peer_id == host_peer.peer_id
             || peer_id.as_u64() == 0
-            || (!resumed && gate.approved.values().any(|a| a.peer_id == peer_id))
+            || (!resumed
+                && (gate.approved.contains_key(&key)
+                    || gate.approved.values().any(|a| a.peer_id == peer_id)))
         {
             Err("peer id not allowed")
         } else if p_guard.len() >= MAX_PEERS && !p_guard.contains_key(&peer_id) {
@@ -1120,7 +1152,7 @@ fn handle_host_client(
                 },
             );
             // The old connection of a resuming guest may not have noticed the drop yet.
-            if let Some(old) = lock(&client_senders).remove(&peer_id) {
+            if let Some(old) = lock(&client_senders).insert(peer_id, tx.clone()) {
                 let _ = old.send(WireMessage::Kick {
                     reason: "replaced by a newer connection".to_string(),
                 });
@@ -1135,17 +1167,34 @@ fn handle_host_client(
             return;
         }
     };
+    // Subscribe before snapshotting, then send Welcome ahead of queued updates.
+    // Do not hold the admission lock while accessing document state.
+    let welcome = WireMessage::Welcome {
+        host_peer,
+        snapshot: lock(&state).export_snapshot(),
+        peers: existing_peers,
+        read_only: peer_info.read_only,
+    };
 
-    let (tx, rx) = mpsc::channel::<WireMessage>();
     let writer_shutdown = stream.try_clone();
 
     // Spawn per-client writer thread.
     let writer_running = Arc::clone(&running);
+    let writer_gate = Arc::clone(&gate);
     let _ = thread::Builder::new()
         .name(format!("rnote-collab-host-writer-{peer_id}"))
         .spawn(move || {
-            while let Ok(msg) = rx.recv() {
+            for msg in std::iter::once(welcome).chain(rx) {
                 let is_kick = matches!(msg, WireMessage::Kick { .. });
+                if !is_kick {
+                    let gate = lock(&writer_gate);
+                    if !writer_running.load(Ordering::Acquire)
+                        || gate.live.get(&peer_id) != Some(&generation)
+                        || gate.banned_keys.contains(&key)
+                    {
+                        break;
+                    }
+                }
                 if write_frame(&mut writer, &msg).is_err() {
                     break;
                 }
@@ -1157,23 +1206,6 @@ fn handle_host_client(
                 let _ = s.shutdown(Shutdown::Both);
             }
         });
-
-    lock(&client_senders).insert(peer_id, tx.clone());
-
-    let snapshot = lock(&state).export_snapshot();
-
-    if tx
-        .send(WireMessage::Welcome {
-            host_peer,
-            snapshot,
-            peers: existing_peers,
-            read_only: peer_info.read_only,
-        })
-        .is_err()
-    {
-        cleanup_host_client(peer_id, &peers, &presences, &client_senders, &event_tx);
-        return;
-    }
 
     broadcast_to_clients(
         &client_senders,
@@ -1193,6 +1225,12 @@ fn handle_host_client(
             Err(CollabError::Timeout) => continue,
             Err(_) => break,
         };
+        {
+            let gate = lock(&gate);
+            if gate.live.get(&peer_id) != Some(&generation) || gate.banned_keys.contains(&key) {
+                break;
+            }
+        }
         if evicted {
             continue;
         }
@@ -1258,16 +1296,13 @@ fn handle_host_client(
 
     let _ = stream.shutdown(Shutdown::Both);
     // A resumed connection replaced this one: its registration is not ours to remove.
-    let current = {
+    {
         let mut gate = lock(&gate);
         let current = gate.live.get(&peer_id) == Some(&generation);
         if current {
             gate.live.remove(&peer_id);
+            cleanup_host_client(peer_id, &peers, &presences, &client_senders, &event_tx);
         }
-        current
-    };
-    if current {
-        cleanup_host_client(peer_id, &peers, &presences, &client_senders, &event_tx);
     }
 }
 
@@ -1288,10 +1323,14 @@ fn await_decision(
     running: &AtomicBool,
     mut request: JoinRequest,
     timeout: Duration,
+    epoch: u64,
 ) -> std::result::Result<JoinDecision, &'static str> {
     let (tx, rx) = mpsc::channel();
     request.id = {
         let mut gate = lock(gate);
+        if gate.revocation_epoch != epoch {
+            return Err("invitation revoked");
+        }
         let id = gate.next();
         gate.pending.insert(id, tx);
         id
@@ -1405,6 +1444,7 @@ struct Approved {
 /// guests: an approved key resumes, a banned key (kicked or denied) is refused for the session.
 #[derive(Default)]
 struct Gate {
+    revocation_epoch: u64,
     invite: Option<Invite>,
     approved: BTreeMap<[u8; 32], Approved>,
     banned_keys: BTreeSet<[u8; 32]>,
@@ -1445,7 +1485,7 @@ fn read_frame_until(reader: &mut impl std::io::Read, deadline: Instant) -> Resul
 
 const TOKEN_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-/// 20 symbols from a 32-symbol alphabet is 100 bits; `random_range` samples without modulo bias.
+/// Sample uniformly from the 32-symbol alphabet (five bits per character).
 fn random_symbols(len: usize) -> String {
     let mut rng = rand::rng();
     (0..len)
@@ -1454,7 +1494,7 @@ fn random_symbols(len: usize) -> String {
 }
 
 fn generate_room_token() -> String {
-    random_symbols(20)
+    random_symbols(26)
 }
 
 fn generate_session_id() -> String {

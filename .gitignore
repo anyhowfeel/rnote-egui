@@ -1,5 +1,7 @@
 /tmp
 /target
+/workspace.sqlite*
+/workspace.token
 /_flatpak_repo
 /_flatpak_app
 /_mesonbuild

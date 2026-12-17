@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "rnote-workspace"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread","macros","net","time","sync"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
+subtle = "2"
+hex = "0.4"
+hyper = { version = "1", features = ["http1","server"] }
+hyper-util = { version = "0.1", features = ["tokio","service"] }
+
+[dev-dependencies]
+ureq = "3.6"
+chacha20poly1305 = "0.11"
+zeroize = "1"
+tempfile = "3"

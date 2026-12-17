@@ -1,7 +1,7 @@
 use rnote_collab::secure::{HostKeys, Identity, Transport, accept_handshake, connect_handshake};
 use rnote_collab::{
     CollabDocState, CollabError, HostConfig, JoinConfig, LanAnnouncement, P2pSession, PeerId,
-    WireMessage, read_frame, write_frame,
+    ShareCode, WireMessage, read_frame, write_frame,
 };
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -240,7 +240,12 @@ fn generated_tokens_are_long_unique_and_short_custom_ones_refused() {
         .token
     };
     let (a, b) = (new_token(), new_token());
-    assert!(a.len() >= 20 && a != b);
+    assert_eq!(a.len(), 26);
+    assert_ne!(a, b);
+    let example = ShareCode::new("192.168.1.42", 48210, a, [1; 32], None);
+    let encoded = example.encode();
+    println!("Generated invite length: {}", encoded.len());
+    assert_eq!(ShareCode::decode(&encoded).unwrap().token, example.token);
 
     let short = P2pSession::host(
         HostConfig {

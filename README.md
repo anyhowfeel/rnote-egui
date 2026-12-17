@@ -28,7 +28,8 @@ This fork uses an egui interface built on eframe and wgpu.
 - **PDF editor** — annotate vector PDF pages, then add, duplicate or remove pages.
 - **Configurable pens** — solid, dashed and dotted strokes, textured drawing and a highlighter with optional non-stacking opacity.
 - **Diagrams** — place and edit shapes, connect nodes, and label connectors.
-- **Share a workspace** — browse shared folders and documents on your own server. Live collaboration between editors is available through peer-to-peer sessions.
+- **Draw together** — [encrypted peer-to-peer sessions](server/SECURITY.md#live-collaboration) with host approval, optional device keys and live cursors.
+- **Share a workspace** — host the [Rust server](server/README.md) directly or with Docker. The updated client encrypts document contents before upload. Folder and file names stay visible.
 - **Insert LaTeX** — write a formula directly in text mode, with a live preview.
 - **Windows x64 installer** and an Arch Linux package.
 

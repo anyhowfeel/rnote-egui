@@ -6,12 +6,20 @@ use crate::{
 use eframe::egui;
 use futures::executor::block_on;
 use rnote_engine::engine::EngineSnapshot;
-use std::time::Duration;
+use sha2::Digest;
+#[path = "workspace_crypto.rs"]
+mod crypto;
+#[path = "workspace_tls.rs"]
+mod tls;
+fn key_id(key: Option<&crypto::Secret>) -> Option<[u8; 32]> {
+    key.map(|k| sha2::Sha256::digest(&**k).into())
+}
 
 #[derive(Clone)]
 pub struct Link {
     base: String,
     path: String,
+    key_id: Option<[u8; 32]>,
     rev: u64,
 }
 impl Link {
@@ -42,6 +50,9 @@ pub struct Workspace {
     pub open: bool,
     base: String,
     token: String,
+    key_input: String,
+    legacy: bool,
+    key: Option<crypto::Secret>,
     folder: String,
     name: String,
     entries: Vec<Entry>,
@@ -70,7 +81,38 @@ fn child(folder: &str, name: &str) -> String {
         format!("{folder}/{name}")
     }
 }
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+        self.key_input.zeroize();
+    }
+}
 impl Workspace {
+    fn connect(&mut self, ctx: &egui::Context) {
+        use zeroize::Zeroize;
+        self.key = if self.legacy {
+            None
+        } else {
+            if self
+                .key_input
+                .trim()
+                .eq_ignore_ascii_case(self.token.trim())
+            {
+                self.status = "Use separate access and document keys".into();
+                return;
+            }
+            match crypto::parse(self.key_input.trim()) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    self.status = e.to_string();
+                    return;
+                }
+            }
+        };
+        self.list(ctx, String::new(), None);
+        self.key_input.zeroize();
+    }
     fn run(
         &mut self,
         ctx: &egui::Context,
@@ -81,12 +123,11 @@ impl Workspace {
         let auth = format!("Bearer {}", self.token.trim());
         self.status = "Working…".into();
         self.pending = Some(job::spawn(ctx, move || {
-            let agent = ureq::Agent::new_with_config(
-                ureq::Agent::config_builder()
-                    .max_redirects(0)
-                    .timeout_global(Some(Duration::from_secs(120)))
-                    .build(),
-            );
+            let agent = tls::agent(
+                &base,
+                std::env::var_os("RNOTE_WORKSPACE_URL"),
+                std::env::var_os("RNOTE_WORKSPACE_CA"),
+            )?;
             work(agent, base, auth)
         }));
     }
@@ -118,6 +159,7 @@ impl Workspace {
         });
     }
     fn download(&mut self, ctx: &egui::Context, path: String) {
+        let key = self.key.clone();
         self.run(ctx, move |agent, base, auth| {
             let mut r = agent
                 .get(endpoint(&base, &path)?)
@@ -130,15 +172,35 @@ impl Workspace {
                 .ok_or_else(|| anyhow::anyhow!("Missing revision"))?
                 .to_str()?
                 .parse()?;
-            let bytes = r.body_mut().with_config().limit(128 << 20).read_to_vec()?;
+            let bytes = r
+                .body_mut()
+                .with_config()
+                .limit((128 << 20) + 48)
+                .read_to_vec()?;
+            let bytes = match &key {
+                Some(k) => crypto::open(k, &path, rev, bytes)?,
+                None => {
+                    anyhow::ensure!(
+                        !bytes.starts_with(b"RNOTE-E1"),
+                        "Reconnect using the document key"
+                    );
+                    bytes
+                }
+            };
             Ok(Reply::Loaded(
-                Link { base, path, rev },
+                Link {
+                    base,
+                    path,
+                    rev,
+                    key_id: key_id(key.as_ref()),
+                },
                 Box::new(block_on(EngineSnapshot::load_from_rnote_bytes(bytes))?),
             ))
         });
     }
     fn publish(&mut self, ctx: &egui::Context, doc: &Document, path: String, rev: u64) {
         let Some(engine) = doc.engine() else { return };
+        let key = self.key.clone();
         let id = doc.id();
         let revision = engine.revision();
         let bytes = engine
@@ -146,6 +208,13 @@ impl Workspace {
             .save_as_rnote_bytes(path.rsplit('/').next().unwrap().to_string());
         self.run(ctx, move |agent, base, auth| {
             let bytes = block_on(bytes)??;
+            let next = rev
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Invalid revision"))?;
+            let bytes = match &key {
+                Some(k) => crypto::seal(k, &path, next, bytes)?,
+                None => bytes,
+            };
             let response = agent
                 .put(endpoint(&base, &path)?)
                 .header("Authorization", auth)
@@ -157,7 +226,8 @@ impl Workspace {
                 Link {
                     base,
                     path,
-                    rev: rev + 1,
+                    rev: next,
+                    key_id: key_id(key.as_ref()),
                 },
                 revision,
             ))
@@ -213,7 +283,12 @@ impl Workspace {
                     ui.label("Self-hosted Rnote server");
                     ui.add(egui::TextEdit::singleline(&mut self.base).hint_text("https://notes.example.org"));
                     ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Workspace token"));
-                    if ui.button("Connect").clicked(){self.list(ctx,String::new(),None)}
+                    ui.checkbox(&mut self.legacy,"Legacy workspace (unencrypted documents)");
+                    if !self.legacy {
+                        ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("Document key (64 hex digits)"));
+                        ui.weak("Keep the document key separate. Names and revisions are visible to the server.");
+                    }
+                    if ui.button("Connect").clicked(){self.connect(ctx)}
                     return
                 }
                 ui.horizontal(|ui|{
@@ -242,7 +317,7 @@ impl Workspace {
                 ui.separator();
                 let doc=&docs[active];
                 ui.label(format!("Active tab · {}",doc.name()));
-                if let Some(link)=&doc.shared && link.base==self.base{
+                if let Some(link)=&doc.shared && link.base==self.base && link.key_id==key_id(self.key.as_ref()){
                     ui.label(link.location());
                     if ui.button("Publish changes").clicked(){self.publish(ctx,doc,link.path.clone(),link.rev)}
                 }

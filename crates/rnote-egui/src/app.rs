@@ -238,6 +238,7 @@ impl RnoteApp {
             workspace: Default::default(),
             collab: {
                 let mut collab = CollabController::default();
+                collab.ui.host_pin = load(cc.storage, "collab-host-pin").unwrap_or_default();
                 if let Some((name, color)) =
                     load::<(String, [u8; 4])>(cc.storage, COLLAB_PROFILE_KEY)
                 {
@@ -1619,6 +1620,7 @@ impl eframe::App for RnoteApp {
             &(self.workspaces.entries(), self.workspaces.selected_index()),
         );
         store(storage, COLOR_SETTERS_KEY, &self.color_picker.setters);
+        store(storage, "collab-host-pin", &self.collab.ui.host_pin);
         store(
             storage,
             COLLAB_PROFILE_KEY,

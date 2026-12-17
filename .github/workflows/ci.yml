@@ -10,6 +10,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  workspace-server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path server/Cargo.toml --check
+      - run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path server/Cargo.toml
+      - name: Start the packaged workspace
+        working-directory: server
+        run: |
+          export RNOTE_TOKEN_PATH="$RUNNER_TEMP/workspace.token"
+          openssl rand -hex 32 > "$RNOTE_TOKEN_PATH"
+          sudo chown 65532:65532 "$RNOTE_TOKEN_PATH"
+          sudo chmod 0400 "$RNOTE_TOKEN_PATH"
+          trap 'docker compose down -v' EXIT
+          docker compose up --build -d --wait --wait-timeout 90
+          sudo cat "$RNOTE_TOKEN_PATH" | RNOTE_TEST_PHASE=write cargo test --locked --test workspace packaged_workspace -- --ignored
+          docker compose up --force-recreate --no-build -d --wait --wait-timeout 90
+          sudo cat "$RNOTE_TOKEN_PATH" | RNOTE_TEST_PHASE=read cargo test --locked --test workspace packaged_workspace -- --ignored
+
   test:
     strategy:
       fail-fast: false
