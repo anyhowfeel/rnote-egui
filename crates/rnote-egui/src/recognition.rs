@@ -112,10 +112,10 @@ struct RecognizerProcess {
 }
 
 impl RecognizerProcess {
-    fn start(program: &Path, device: Device) -> anyhow::Result<Self> {
+    fn start(program: &Path, device: Device, model: ModelId) -> anyhow::Result<Self> {
         let mut command = if program.as_os_str().is_empty() {
             let mut command = Command::new(std::env::current_exe()?);
-            command.arg(crate::inktex::ARGUMENT);
+            command.arg(model.serve_argument());
             command
         } else {
             Command::new(program)
@@ -187,7 +187,7 @@ fn serve(jobs: Receiver<Job>, ctx: egui::Context) {
             .map_or_else(
                 || {
                     models::fetch_if_missing(job.model)?;
-                    RecognizerProcess::start(&job.program, job.device)
+                    RecognizerProcess::start(&job.program, job.device, job.model)
                 },
                 Ok,
             )

@@ -361,6 +361,43 @@ impl EngineDocument {
         self.handle_widget_flags(widget_flags);
     }
 
+    /// Writes strokes with the pen, as if a hand drew them, starting at `origin` on the page. A
+    /// stroke is `[x, y, pressure]` points; the engine makes of them what the current pen makes
+    /// of what it is given, so they look like anything drawn with it.
+    pub fn write_strokes(
+        &mut self,
+        strokes: &[Vec<[f32; 3]>],
+        origin: [f32; 2],
+        pen_mode: Option<rnote_engine::pens::PenMode>,
+    ) {
+        let camera = self.engine.camera.transform();
+        let mut time = Instant::now();
+        for stroke in strokes.iter().filter(|s| !s.is_empty()) {
+            // The pen takes positions as shown, so a place on the page is mapped through the camera.
+            let sample = |p: &[f32; 3], state, time| {
+                let shown = camera.transform_point2(Vector2::new(
+                    f64::from(origin[0] + p[0]),
+                    f64::from(origin[1] + p[1]),
+                ));
+                PointerSample {
+                    pos: egui::pos2(shown.x as f32, shown.y as f32),
+                    pressure: f64::from(p[2]),
+                    state,
+                    pen_mode,
+                    modifier_keys: std::collections::HashSet::new(),
+                    time,
+                }
+            };
+            for point in stroke {
+                self.handle_pointer(sample(point, PenState::Down, time));
+                time += std::time::Duration::from_millis(8);
+            }
+            let last = stroke[stroke.len() - 1];
+            self.handle_pointer(sample(&last, PenState::Up, time));
+            time += std::time::Duration::from_millis(8);
+        }
+    }
+
     /// Pass the widget flags of changes to [`Self::handle_widget_flags`].
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
@@ -450,7 +487,6 @@ fn forward_engine_tasks(engine: &mut Engine, ctx: &egui::Context) -> mpsc::Recei
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io;
     use rnote_compose::penevent::PenState;
     use std::collections::HashSet;
 
@@ -458,6 +494,38 @@ mod tests {
         let mut document = EngineDocument::new(&egui::Context::default());
         document.set_viewport(egui::vec2(800.0, 600.0), 1.0);
         document
+    }
+
+    #[test]
+    fn written_strokes_come_back_with_their_pressure_and_where_they_were_put() {
+        let mut document = document();
+        let stroke: Vec<[f32; 3]> = (0..16)
+            .map(|i| {
+                [
+                    i as f32 * 8.0,
+                    (i as f32 * 0.6).sin() * 12.0,
+                    0.2 + i as f32 * 0.04,
+                ]
+            })
+            .collect();
+        document.write_strokes(&[stroke.clone(), stroke], [100.0, 200.0], None);
+        let written = document.engine().written_pen_points();
+        assert_eq!(written.len(), 2, "one stroke for each");
+        let first = &written[0];
+        assert!(first.len() >= 2);
+        // The pen smooths its input but keeps the pressure, which rises along the stroke.
+        assert!(first[0][2] < first[first.len() - 1][2], "{first:?}");
+        let (min_x, max_x) = first.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+            (lo.min(p[0]), hi.max(p[0]))
+        });
+        assert!(
+            (min_x - 100.0).abs() < 2.0 && (max_x - 220.0).abs() < 2.0,
+            "{min_x} {max_x}"
+        );
+        assert!(
+            first.iter().all(|p| (p[1] - 200.0).abs() < 14.0),
+            "{first:?}"
+        );
     }
 
     fn draw_stroke(document: &mut EngineDocument) {
@@ -515,7 +583,8 @@ mod tests {
         assert!(!drawn.unsaved_changes);
 
         let ctx = egui::Context::default();
-        let snapshot = io::load_rnote(&ctx, stroke_path).wait().unwrap();
+        let bytes = std::fs::read(&stroke_path).unwrap();
+        let snapshot = block_on(EngineSnapshot::load_from_rnote_bytes(bytes)).unwrap();
         let loaded = EngineDocument::from_snapshot(&ctx, snapshot);
         assert!(!loaded.unsaved_changes);
         assert!(!loaded.is_pristine());

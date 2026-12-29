@@ -12,6 +12,7 @@ version.workspace = true
 chacha20poly1305 = "0.11"
 zeroize = "1"
 qrcode = { version = "0.14", default-features = false }
+rnote-canvas = { workspace = true }
 rnote-collab = { workspace = true }
 rnote-compose = { workspace = true }
 rnote-engine = { workspace = true }
@@ -20,7 +21,6 @@ rnote-render = { workspace = true }
 
 anyhow = { workspace = true }
 arboard = "3.7"
-bytemuck = { version = "1.23", features = ["derive"] }
 eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "clipboard",
@@ -65,7 +65,9 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
-raw-window-handle = "0.6"
+
+# The test which injects pen input into the running application.
+[target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

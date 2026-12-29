@@ -1,20 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod canvas;
 mod clipboard;
 mod collab_controller;
 mod demo;
 mod diagram_controller;
 mod document;
 mod engine_actions;
-mod engine_document;
 mod enrollment;
+mod handwriting;
 mod inktex;
-mod input;
 mod io;
-mod job;
-mod keyboard;
 mod models;
 mod panels;
 mod recognition;
@@ -23,11 +19,14 @@ mod widgets;
 mod workspace;
 
 use eframe::egui;
+use rnote_canvas::{canvas, engine_document, input, job, keyboard};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some(inktex::ARGUMENT) {
-        return inktex::serve();
+    match std::env::args().nth(1).as_deref() {
+        Some(inktex::ARGUMENT) => return inktex::serve(),
+        Some(handwriting::ARGUMENT) => return handwriting::serve(),
+        _ => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(

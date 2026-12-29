@@ -1,0 +1,47 @@
+[package]
+authors.workspace = true
+description = "The drawing surface of Rnote for egui: the pen canvas, stylus input and the engine driven from the frame loop."
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+name = "rnote-canvas"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+rnote-compose = { workspace = true }
+rnote-engine = { workspace = true }
+rnote-frame = { workspace = true }
+
+anyhow = { workspace = true }
+bytemuck = { version = "1.23", features = ["derive"] }
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "wayland", "x11"] }
+futures = { workspace = true }
+image = { workspace = true }
+kurbo = { workspace = true }
+parry2d-f64 = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+hayro-syntax = { workspace = true }
+tempfile = { workspace = true }
+usvg = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Performance",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -4,6 +4,8 @@
 //! (Windows Ink) into a single ordered list of [`StylusSample`]s per frame.
 
 mod egui_source;
+#[cfg(target_os = "linux")]
+mod linux_tablet;
 #[cfg(windows)]
 mod windows_ink;
 
@@ -78,21 +80,51 @@ pub struct StylusInput {
     /// Pointer ids delivered by a native source, their egui touch duplicates are dropped.
     native_pen_ids: HashSet<u64>,
     last_native_pen: Option<Instant>,
+    /// Frame statistics logged once per second at debug level.
+    stats: (Instant, u32, u32),
     #[cfg(windows)]
     ink: Option<windows_ink::InkSource>,
+    #[cfg(target_os = "linux")]
+    tablet: Option<linux_tablet::TabletSource>,
 }
 
 impl StylusInput {
-    #[cfg_attr(not(windows), allow(unused_variables))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self {
             egui: EguiSource::default(),
             native_pen_ids: HashSet::new(),
             last_native_pen: None,
+            stats: (Instant::now(), 0, 0),
             #[cfg(windows)]
             ink: windows_ink::InkSource::attach(cc)
                 .inspect_err(|e| tracing::warn!("Windows Ink pen input unavailable: {e:?}"))
                 .ok(),
+            #[cfg(target_os = "linux")]
+            tablet: linux_tablet::TabletSource::attach(cc)
+                .inspect_err(|e| tracing::info!("Wayland tablet input unavailable: {e:#}"))
+                .ok(),
+        }
+    }
+
+    /// Pointer events that stand in for the pen on egui widgets when the compositor delivers
+    /// the pen only through the tablet protocol. Skipped when real pointer events arrive anyway.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn inject_ui_events(&self, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "linux")]
+        if let Some(tablet) = &self.tablet {
+            let pending = tablet.ui_events();
+            let real_pointer = raw_input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::Touch { .. }
+                )
+            });
+            if !real_pointer {
+                raw_input.events.extend(pending);
+            }
         }
     }
 
@@ -101,7 +133,9 @@ impl StylusInput {
     pub fn has_native_pen(&self) -> bool {
         #[cfg(windows)]
         return self.ink.is_some();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        return self.tablet.is_some();
+        #[cfg(not(any(windows, target_os = "linux")))]
         false
     }
 
@@ -120,6 +154,10 @@ impl StylusInput {
         if let Some(ink) = &self.ink {
             ink.drain(ctx.pixels_per_point(), &mut samples);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(tablet) = &mut self.tablet {
+            tablet.drain(ctx, &mut samples);
+        }
         let now = Instant::now();
         let middle_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
         if !samples.is_empty() {
@@ -132,6 +170,17 @@ impl StylusInput {
             self.last_native_pen = Some(now);
         }
         let native_count = samples.len();
+        self.stats.1 += 1;
+        self.stats.2 += native_count as u32;
+        if self.stats.0.elapsed() >= Duration::from_secs(1) {
+            tracing::debug!(
+                target: "rnote::input::stats",
+                frames = self.stats.1,
+                native_samples = self.stats.2,
+                "per second"
+            );
+            self.stats = (Instant::now(), 0, 0);
+        }
         ctx.input(|i| {
             self.egui
                 .process(&i.events, now, &self.native_pen_ids, &mut samples)
@@ -143,7 +192,9 @@ impl StylusInput {
             let mut idx = 0;
             samples.retain(|s| {
                 let keep = idx < native_count
-                    || s.tool != Tool::Mouse
+                    // Whatever egui derived from the same pen (emulated mouse, or emulated touch
+                    // read as a pen) duplicates the native samples and fights them for the contact.
+                    || !matches!(s.tool, Tool::Mouse | Tool::Pen | Tool::Eraser)
                     || s.buttons.middle
                     || matches!(s.phase, Phase::Up | Phase::Cancel);
                 idx += 1;

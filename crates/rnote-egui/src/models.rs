@@ -66,7 +66,7 @@ const FORMULA: Spec = Spec {
     base_url: "https://github.com/Wosca/inktex/releases/download/v0.7.0-inktex-v4/",
     asset: &[Asset::Zip {
         name: "inktex-v4-onnx-int8.zip",
-        sha256: "3487db35688eb6b412475093e93e393faede7482b8cb37e8987f8a5500e174cd",
+        sha256: "19c179a50f94a5a4a15732f1e12e5197a3c691de5fb846ad39c2d3d46f4c3fdd",
     }],
     files: &[
         "manifest.json",
@@ -91,7 +91,15 @@ impl ModelId {
 
     /// Whether Rnote can run the model itself, without a recognizer program.
     pub fn built_in(self) -> bool {
-        self == Self::Formula
+        true
+    }
+
+    /// The argument Rnote starts itself with to run the model, as a recognizer program.
+    pub fn serve_argument(self) -> &'static str {
+        match self {
+            Self::Text => crate::handwriting::ARGUMENT,
+            Self::Formula => crate::inktex::ARGUMENT,
+        }
     }
 
     pub fn folder(self) -> Option<PathBuf> {

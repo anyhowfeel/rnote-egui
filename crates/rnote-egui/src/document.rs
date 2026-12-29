@@ -1,10 +1,11 @@
-use crate::canvas::{self, CanvasInput, Navigation, PenRouter};
+use crate::canvas::{self, Navigation};
 use crate::demo::DemoScene;
 use crate::engine_document::EngineDocument;
 use crate::input::StylusSample;
 use crate::panels::menus;
 use eframe::egui;
 use kurbo::Size;
+use rnote_canvas::Surface;
 use rnote_engine::engine::EngineConfigShared;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,18 +18,17 @@ pub struct Document {
     id: DocumentId,
     pub path: Option<PathBuf>,
     content: Content,
-    pen_router: PenRouter,
 }
 
 enum Content {
-    Engine(Box<EngineDocument>),
+    Engine(Box<Surface>),
     Demo(DemoScene),
 }
 
 impl Document {
     /// A new document sharing the application wide engine `config`.
     pub fn new(ctx: &egui::Context, config: &EngineConfigShared) -> Self {
-        Self::with_engine(None, EngineDocument::new(ctx), config)
+        Self::with_content(None, Content::Engine(Box::new(Surface::new(ctx, config))))
     }
 
     pub fn demo() -> Self {
@@ -36,17 +36,10 @@ impl Document {
     }
 
     pub fn from_engine(path: Option<PathBuf>, engine: EngineDocument) -> Self {
-        Self::with_content(path, Content::Engine(Box::new(engine)))
-    }
-
-    fn with_engine(
-        path: Option<PathBuf>,
-        mut engine: EngineDocument,
-        config: &EngineConfigShared,
-    ) -> Self {
-        engine.install_config(config);
-        engine.unsaved_changes = false;
-        Self::with_content(path, Content::Engine(Box::new(engine)))
+        Self::with_content(
+            path,
+            Content::Engine(Box::new(Surface::from_engine(engine))),
+        )
     }
 
     fn with_content(path: Option<PathBuf>, content: Content) -> Self {
@@ -56,7 +49,6 @@ impl Document {
             path,
             shared: None,
             content,
-            pen_router: PenRouter::default(),
         }
     }
 
@@ -66,28 +58,37 @@ impl Document {
 
     pub fn engine(&self) -> Option<&EngineDocument> {
         match &self.content {
-            Content::Engine(engine) => Some(engine),
+            Content::Engine(surface) => Some(surface.engine()),
             Content::Demo(_) => None,
         }
     }
 
     pub fn engine_mut(&mut self) -> Option<&mut EngineDocument> {
         match &mut self.content {
-            Content::Engine(engine) => Some(engine),
+            Content::Engine(surface) => Some(surface.engine_mut()),
             Content::Demo(_) => None,
         }
     }
 
     pub fn set_touch_drawing(&mut self, enabled: bool) {
-        self.pen_router.touch_drawing = enabled;
+        if let Content::Engine(surface) = &mut self.content {
+            surface.set_touch_drawing(enabled);
+        }
     }
 
     pub fn is_drawing(&self) -> bool {
-        self.pen_router.is_drawing()
+        matches!(&self.content, Content::Engine(surface) if surface.is_drawing())
+    }
+
+    /// Keeps the page from being panned or zoomed, as in a fixed writing area.
+    pub fn lock_navigation(&mut self) {
+        if let Content::Engine(surface) = &mut self.content {
+            surface.lock_navigation();
+        }
     }
 
     pub fn set_active(&mut self, active: bool) {
-        if let Content::Engine(engine) = &mut self.content {
+        if let Some(engine) = self.engine_mut() {
             engine.set_active(active);
         }
     }
@@ -130,47 +131,15 @@ impl Document {
         samples: &[StylusSample],
         pen_recently_active: bool,
     ) -> egui::Response {
-        let Self {
-            content,
-            pen_router,
-            ..
-        } = self;
-        pen_router.pen_recently_active = pen_recently_active;
-        canvas::show(ui, |response| {
-            let navigation = Navigation::from_input(response, !pen_recently_active);
-            let size = response.rect.size();
-            match content {
-                Content::Engine(engine) => {
-                    engine.update();
-                    engine.set_viewport(size, response.ctx.pixels_per_point());
-                    crate::keyboard::forward(response, engine);
-                    if let Some(navigation) = navigation {
-                        engine.navigate(navigation);
-                    }
-                    let modifiers = response.ctx.input(|input| input.modifiers);
-                    let layer_id = response.layer_id;
-                    let ctx = &response.ctx;
-                    for input in pen_router.route(
-                        samples,
-                        response.rect,
-                        |pos| ctx.layer_id_at(pos).is_none_or(|layer| layer == layer_id),
-                        modifiers,
-                    ) {
-                        match input {
-                            CanvasInput::Pen(sample) => engine.handle_pointer(sample),
-                            CanvasInput::Shortcut(key) => engine.handle_shortcut(key),
-                            CanvasInput::Navigate(navigation) => engine.navigate(navigation),
-                        }
-                    }
-                    engine.render(size)
+        match &mut self.content {
+            Content::Engine(surface) => surface.show(ui, samples, pen_recently_active),
+            Content::Demo(demo) => canvas::show(ui, |response| {
+                let size = response.rect.size();
+                if let Some(navigation) = Navigation::from_input(response, !pen_recently_active) {
+                    demo.navigate(navigation);
                 }
-                Content::Demo(demo) => {
-                    if let Some(navigation) = navigation {
-                        demo.navigate(navigation);
-                    }
-                    demo.render(Size::new(size.x.into(), size.y.into()))
-                }
-            }
-        })
+                demo.render(Size::new(size.x.into(), size.y.into()))
+            }),
+        }
     }
 }

@@ -190,7 +190,9 @@ impl Engine {
             * Affine::scale(self.camera.total_zoom());
         let doc_bounds = self.document.bounds();
 
-        self.push_document_shadow(&mut frame, transform);
+        if !self.config.read().hide_page_shadow {
+            self.push_document_shadow(&mut frame, transform);
+        }
 
         frame.push(Command::PushClip(
             self.camera.transform_bounds(doc_bounds).to_kurbo_rect(),

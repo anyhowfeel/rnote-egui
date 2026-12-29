@@ -744,8 +744,12 @@ impl RnoteApp {
             ));
             return;
         }
-        self.enrollment
-            .open(ctx, &mut self.recognition, &self.settings.text);
+        self.enrollment.open(
+            ctx,
+            &mut self.recognition,
+            &self.settings.text,
+            &self.engine_config,
+        );
     }
 
     fn import_handwriting(&mut self, ctx: &egui::Context) {
@@ -1316,8 +1320,12 @@ impl RnoteApp {
                 crate::input::Tool::Pen | crate::input::Tool::Eraser => {
                     self.last_pointer = Some((sample.pos, true));
                 }
+                // The tail of a pen contact reaches egui as mouse events too; with a real pen
+                // around they must not bring the system cursor back for a few frames.
                 crate::input::Tool::Mouse => {
-                    self.last_pointer = Some((sample.pos, false));
+                    if !self.input.pen_recently_active() {
+                        self.last_pointer = Some((sample.pos, false));
+                    }
                 }
                 crate::input::Tool::Touch => {
                     self.last_pointer = None;
@@ -1501,6 +1509,10 @@ fn overlay<R>(
 }
 
 impl eframe::App for RnoteApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.input.inject_ui_events(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::sync(&ctx, self.settings.app_menu.color_scheme);
@@ -1733,8 +1745,13 @@ impl eframe::App for RnoteApp {
         }
         self.draw_canvas_cursor(&ctx, canvas, canvas_layer, &samples);
         self.return_to_drawing_pen();
-        self.enrollment
-            .show(&ctx, &mut self.recognition, &self.settings.text, &samples);
+        self.enrollment.show(
+            &ctx,
+            &mut self.recognition,
+            &self.settings.text,
+            &samples,
+            self.input.pen_recently_active(),
+        );
         if !self.focus_mode {
             self.overlays(&ctx, canvas, &mut actions);
         }

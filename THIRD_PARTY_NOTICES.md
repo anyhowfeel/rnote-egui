@@ -23,8 +23,8 @@ The optional formula model is InkTeX v4 by Wosca. Rnote downloads the author's I
 
 ## Runtime support
 
-Rnote runs the formula model on the CPU with [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT licence, Copyright (c) Microsoft Corporation), which is linked into the application.
+Rnote runs both models on the CPU with [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT licence, Copyright (c) Microsoft Corporation), which is linked into the application.
 
-Text recognition needs a recognizer executable configured by the user, which can also be used for formulas. Rnote passes it the directory of the models and the selected device. The executable must implement Rnote's line-based JSON protocol. Device discovery and fallback depend on it.
+A recognizer executable configured by the user can be used instead, for text and for formulas. Rnote passes it the directory of the models and the selected device. The executable must implement Rnote's line-based JSON protocol. Device discovery and fallback depend on it.
 
 Do not describe text recognition as ready to use, nor any recognition as hardware-accelerated.

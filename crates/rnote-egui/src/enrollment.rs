@@ -1,30 +1,26 @@
 //! Handwriting which the user wrote for texts they were asked for, to teach a recognizer their
 //! hand. It is kept with the settings and can be exported to another machine.
 
-use crate::input::{Phase, StylusSample, Tool};
+use crate::document::Document;
+use crate::input::StylusSample;
 use crate::panels::settings::RecognizerSettings;
 use crate::recognition::{Answer, Recognition, Sample};
 use crate::widgets::i18n::tr;
-use eframe::egui::{self, Align2, Color32, LayerId, Rect, RichText, Sense, Vec2};
+use eframe::egui::{self, Align2, LayerId, Rect, RichText, Vec2};
+use rnote_engine::document::background::PatternStyle;
+use rnote_engine::engine::EngineConfigShared;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 
-const CANVAS_SIZE: Vec2 = Vec2::new(560.0, 180.0);
-const PEN_WIDTH: f32 = 2.5;
-/// A pen pressing with half its strength draws a line of the pen width.
-const PRESSURE_BASE: f32 = 0.5;
+/// The writing area grows with the window, between these sizes.
+const MIN_CANVAS: Vec2 = Vec2::new(600.0, 220.0);
+const MAX_CANVAS: Vec2 = Vec2::new(1200.0, 380.0);
 const PROMPT_SIZE: f32 = 32.0;
 /// How often each character is written in a round of asking.
-const WRITINGS_PER_ROUND: usize = 5;
-/// How many times the corners of the stroke are cut to draw it smoothly.
-const SMOOTHING_PASSES: usize = 2;
+const WRITINGS_PER_ROUND: usize = 3;
 /// Shown in place of a text while the next one is being chosen, so that the window keeps its size.
 const WAITING_TEXT: &str = "…";
-
-/// A point of a stroke as it is written: where it is in the writing area and how hard the pen
-/// pressed.
-type Point = [f32; 3];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -88,9 +84,9 @@ struct Session {
     progress: Option<f32>,
     /// How many rounds of asking were started, each asking every character once more.
     rounds: usize,
-    strokes: Vec<Vec<Point>>,
-    /// The pointer which writes, from its first contact to its end.
-    contact: Option<u64>,
+    /// Where the user writes: a document of its own, so that the pen feels as on the canvas, with
+    /// the brushes the user chose, and scribbling erases.
+    writing: Document,
     /// Texts the user declined to write.
     skipped: Vec<String>,
     /// Where the writing is, as of the last frame.
@@ -122,13 +118,13 @@ impl Enrollment {
         ctx: &egui::Context,
         recognition: &mut Recognition,
         recognizer: &RecognizerSettings,
+        config: &EngineConfigShared,
     ) {
         self.session = Some(Session {
             prompt: self.ask(ctx, recognition, recognizer, &[], 1),
             progress: None,
             rounds: 1,
-            strokes: Vec::new(),
-            contact: None,
+            writing: writing_document(ctx, config),
             skipped: Vec::new(),
             area: None,
         });
@@ -138,7 +134,7 @@ impl Enrollment {
     pub fn writing_area(&self) -> Option<(Rect, LayerId, bool)> {
         let session = self.session.as_ref()?;
         let (rect, layer) = session.area?;
-        Some((rect, layer, session.contact.is_some()))
+        Some((rect, layer, session.writing.is_drawing()))
     }
 
     fn ask(
@@ -171,6 +167,7 @@ impl Enrollment {
         recognition: &mut Recognition,
         recognizer: &RecognizerSettings,
         samples: &[StylusSample],
+        pen_recently_active: bool,
     ) {
         let Some(session) = self.session.as_mut() else {
             return;
@@ -194,12 +191,15 @@ impl Enrollment {
         }
         let (mut open, mut step) = (true, None);
         let saved = self.handwriting.count();
+        let size = canvas_size(ctx);
         egui::Window::new(tr("Teach Your Handwriting"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| step = show_session(ui, session, saved, samples));
+            .show(ctx, |ui| {
+                step = show_session(ui, session, saved, samples, pen_recently_active, size);
+            });
         match step {
             Some(Step::Save) => self.save(ctx, recognition, recognizer),
             Some(Step::Skip) => self.skip(ctx, recognition, recognizer),
@@ -231,7 +231,8 @@ impl Enrollment {
         let (skipped, rounds) = (skipped.clone(), *rounds);
         let prompt = self.ask(ctx, recognition, recognizer, &skipped, rounds);
         if let Some(session) = self.session.as_mut() {
-            (session.prompt, session.strokes) = (prompt, Vec::new());
+            session.prompt = prompt;
+            clear_writing(&mut session.writing);
         }
     }
 
@@ -261,7 +262,7 @@ impl Enrollment {
     ) {
         let Some(Session {
             prompt: Prompt::Text(text),
-            strokes,
+            writing,
             skipped,
             rounds,
             ..
@@ -269,14 +270,11 @@ impl Enrollment {
         else {
             return;
         };
-        let strokes = std::mem::take(strokes)
-            .iter()
-            .map(|stroke| stroke.iter().map(|&[x, y, _]| [x, y]).collect())
-            .collect();
-        let sample = Sample {
-            text: text.clone(),
-            strokes,
+        let Some(ink) = written_ink(writing) else {
+            return;
         };
+        let sample = Sample::from_ink(text, &ink);
+        clear_writing(writing);
         let (skipped, rounds) = (skipped.clone(), *rounds);
         self.handwriting.add(sample.clone());
         let prompt = self.ask(ctx, recognition, recognizer, &skipped, rounds);
@@ -293,15 +291,16 @@ fn show_session(
     session: &mut Session,
     saved: usize,
     samples: &[StylusSample],
+    pen_recently_active: bool,
+    size: Vec2,
 ) -> Option<Step> {
     let mut step = None;
-    if let Some(progress) = session.progress {
-        ui.add(
-            egui::ProgressBar::new(progress)
-                .desired_width(CANVAS_SIZE.x)
-                .show_percentage(),
-        );
-    }
+    // Always there, so that the window does not grow when the first answer comes.
+    ui.add(
+        egui::ProgressBar::new(session.progress.unwrap_or(0.0))
+            .desired_width(size.x)
+            .show_percentage(),
+    );
     match &session.prompt {
         Prompt::Failed(error) => {
             ui.label(error.as_str());
@@ -316,10 +315,24 @@ fn show_session(
                 }
             });
         }
-        Prompt::Waiting(_) => step = show_writing(ui, session, WAITING_TEXT, false, samples),
+        Prompt::Waiting(_) => {
+            step = show_writing(
+                ui,
+                session,
+                WAITING_TEXT,
+                false,
+                (samples, pen_recently_active, size),
+            );
+        }
         Prompt::Text(text) => {
             let text = text.clone();
-            step = show_writing(ui, session, &text, true, samples);
+            step = show_writing(
+                ui,
+                session,
+                &text,
+                true,
+                (samples, pen_recently_active, size),
+            );
         }
     }
     ui.separator();
@@ -341,28 +354,53 @@ fn show_writing(
     session: &mut Session,
     text: &str,
     active: bool,
-    samples: &[StylusSample],
+    (samples, pen_recently_active, size): (&[StylusSample], bool, Vec2),
 ) -> Option<Step> {
     let mut step = None;
-    ui.label(tr("Write this as you would on paper:"));
+    ui.horizontal(|ui| {
+        ui.label(tr("Write this as you would on paper:"));
+        if !active {
+            // The first text takes a moment: the model is loaded.
+            ui.spinner();
+        }
+    });
     ui.label(RichText::new(text).size(PROMPT_SIZE).strong());
     let fed = if active { samples } else { &[] };
-    session.area = Some(write_on(
-        ui,
-        &mut session.strokes,
-        &mut session.contact,
-        fed,
-    ));
+    let response = ui
+        .allocate_ui(size, |ui| {
+            session.writing.show(ui, fed, pen_recently_active)
+        })
+        .inner;
+    ui.painter().rect_stroke(
+        response.rect,
+        0.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    // One blue line across the middle, as a guide to write on, which stays where it is.
+    let y = response.rect.center().y;
+    ui.painter().hline(
+        response.rect.x_range(),
+        y,
+        egui::Stroke::new(
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(70, 130, 230, 150),
+        ),
+    );
+    session.area = Some((response.rect, ui.layer_id()));
     ui.horizontal(|ui| {
         ui.add_enabled_ui(active, |ui| {
             if ui.button(tr("Clear")).clicked() {
-                session.strokes.clear();
+                clear_writing(&mut session.writing);
             }
             if ui.button(tr("Skip this text")).clicked() {
                 step = Some(Step::Skip);
             }
             let save = egui::Button::new(tr("Save and continue"));
-            if ui.add_enabled(!session.strokes.is_empty(), save).clicked() {
+            if ui
+                .add_enabled(has_writing(&session.writing), save)
+                .clicked()
+            {
                 step = Some(Step::Save);
             }
         });
@@ -370,82 +408,56 @@ fn show_writing(
     step
 }
 
-/// A white area to write on, fed like the canvas by the samples of the pen, a finger or the mouse,
-/// so that it feels the same. The width of the line follows the pressure. Returns where it is.
-fn write_on(
-    ui: &mut egui::Ui,
-    strokes: &mut Vec<Vec<Point>>,
-    contact: &mut Option<u64>,
-    samples: &[StylusSample],
-) -> (Rect, LayerId) {
-    let (response, painter) = ui.allocate_painter(CANVAS_SIZE, Sense::hover());
-    let rect = response.rect;
-    let on_top = |pos| ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
-    // A tap this close to the buttons below presses one of them, and is not writing
-    let writable = rect.with_max_y(rect.max.y - ui.style().interaction.interact_radius * 2.0);
-    for sample in samples.iter().filter(|s| s.tool != Tool::Eraser) {
-        let held = match sample.tool {
-            Tool::Mouse => sample.buttons.primary && sample.phase != Phase::Cancel,
-            _ => matches!(sample.phase, Phase::Down | Phase::Move),
-        };
-        let point = [
-            sample.pos.x - rect.min.x,
-            sample.pos.y - rect.min.y,
-            sample.pressure,
-        ];
-        match *contact {
-            None if held && writable.contains(sample.pos) && on_top(sample.pos) => {
-                *contact = Some(sample.id);
-                strokes.push(vec![point]);
-            }
-            Some(id) if id == sample.id => match strokes.last_mut() {
-                Some(stroke) if held => stroke.push(point),
-                _ => *contact = None,
-            },
-            _ => {}
-        }
-    }
-    painter.rect_filled(rect, 6.0, Color32::WHITE);
-    painter.rect_stroke(
-        rect,
-        6.0,
-        ui.visuals().widgets.noninteractive.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    let at = |&[x, y, _]: &Point| rect.min + Vec2::new(x, y);
-    for stroke in strokes.iter() {
-        let smooth = smoothed(stroke);
-        for pair in smooth.windows(2) {
-            let width = PEN_WIDTH * (PRESSURE_BASE + pair[1][2]);
-            let line = egui::Stroke::new(width, Color32::BLACK);
-            painter.line_segment([at(&pair[0]), at(&pair[1])], line);
-        }
-        for point in &smooth {
-            let radius = PEN_WIDTH * (PRESSURE_BASE + point[2]) / 2.0;
-            painter.circle_filled(at(point), radius, Color32::BLACK);
-        }
-    }
-    (rect, ui.layer_id())
+/// The size of the writing area, which follows the window.
+fn canvas_size(ctx: &egui::Context) -> Vec2 {
+    let window = ctx.content_rect().size();
+    Vec2::new(
+        (window.x * 0.6).clamp(MIN_CANVAS.x, MAX_CANVAS.x),
+        (window.y * 0.3).clamp(MIN_CANVAS.y, MAX_CANVAS.y),
+    )
 }
 
-/// The stroke with its corners cut, as the pen path of the canvas is drawn smooth.
-fn smoothed(stroke: &[Point]) -> Vec<Point> {
-    let mut points = stroke.to_vec();
-    for _ in 0..SMOOTHING_PASSES {
-        if points.len() < 3 {
-            break;
-        }
-        let mut cut = vec![points[0]];
-        for pair in points.windows(2) {
-            let mix =
-                |a: Point, b: Point, t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-            cut.push(mix(pair[0], pair[1], 0.25));
-            cut.push(mix(pair[0], pair[1], 0.75));
-        }
-        cut.push(points[points.len() - 1]);
-        points = cut;
+/// A plain white page to write on, with the pens of the user's `config`, but a copy of it: the
+/// settings of the pens stay as they are, and scribbling erases here whatever they say.
+fn writing_document(ctx: &egui::Context, config: &EngineConfigShared) -> Document {
+    let config = EngineConfigShared::from(config.read().clone());
+    config
+        .write()
+        .pens_config
+        .brush_config
+        .set_scribbles_to_erase(true);
+    let mut document = Document::new(ctx, &config);
+    document.lock_navigation();
+    if let Some(engine) = document.engine_mut() {
+        engine.apply(|engine| {
+            let page = &mut engine.document.config;
+            page.background.color = rnote_compose::Color::WHITE;
+            // The guide line is drawn over the page, where it stays whatever happens to the page.
+            page.background.pattern = PatternStyle::None;
+            page.format.show_borders = false;
+            page.format.show_origin_indicator = false;
+            engine.background_rendering_regenerate()
+        });
+        engine.unsaved_changes = false;
     }
-    points
+    document
+}
+
+fn has_writing(document: &Document) -> bool {
+    document.engine().is_some_and(|e| e.engine().has_ink())
+}
+
+/// What was written, if anything.
+fn written_ink(document: &mut Document) -> Option<rnote_engine::engine::ink::Ink> {
+    let engine = document.engine_mut()?;
+    engine.engine().written_ink()
+}
+
+fn clear_writing(document: &mut Document) {
+    if let Some(engine) = document.engine_mut() {
+        engine.apply(|engine| engine.clear());
+        engine.unsaved_changes = false;
+    }
 }
 
 #[cfg(test)]
@@ -500,14 +512,5 @@ mod tests {
         let json = serde_json::to_string(&handwriting).unwrap();
         let back: Handwriting = serde_json::from_str(&json).unwrap();
         assert_eq!(back.samples, handwriting.samples);
-    }
-
-    #[test]
-    fn smoothing_keeps_the_ends_and_adds_points() {
-        let stroke = [[0.0, 0.0, 0.5], [10.0, 0.0, 0.5], [10.0, 10.0, 0.5]];
-        let smooth = smoothed(&stroke);
-        assert_eq!(smooth.first(), stroke.first());
-        assert_eq!(smooth.last(), stroke.last());
-        assert!(smooth.len() > stroke.len());
     }
 }

@@ -5906,6 +5906,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rnote-canvas"
+version = "0.16.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "eframe",
+ "futures",
+ "hayro-syntax",
+ "image",
+ "kurbo",
+ "parry2d-f64",
+ "raw-window-handle",
+ "rnote-compose",
+ "rnote-engine",
+ "rnote-frame",
+ "tempfile",
+ "tracing",
+ "usvg",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rnote-cli"
 version = "0.16.0"
 dependencies = [
@@ -5978,7 +6003,6 @@ version = "0.16.0"
 dependencies = [
  "anyhow",
  "arboard",
- "bytemuck",
  "chacha20poly1305",
  "eframe",
  "futures",
@@ -5995,9 +6019,9 @@ dependencies = [
  "parry2d-f64",
  "piet",
  "qrcode",
- "raw-window-handle",
  "resvg",
  "rfd",
+ "rnote-canvas",
  "rnote-collab",
  "rnote-compose",
  "rnote-engine",

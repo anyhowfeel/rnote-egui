@@ -5,6 +5,7 @@ members = [
     "crates/rnote-cli",
     "crates/rnote-frame",
     "crates/rnote-render",
+    "crates/rnote-canvas",
     "crates/rnote-egui",
     "crates/rnote-collab",
 ]
@@ -22,6 +23,7 @@ version = "0.16.0"
 [workspace.dependencies]
 rnote-compose = { version = "0.16.0", path = "crates/rnote-compose" }
 rnote-engine = { version = "0.16.0", path = "crates/rnote-engine" }
+rnote-canvas = { version = "0.16.0", path = "crates/rnote-canvas" }
 rnote-frame = { version = "0.16.0", path = "crates/rnote-frame" }
 rnote-render = { version = "0.16.0", path = "crates/rnote-render" }
 rnote-collab = { version = "0.16.0", path = "crates/rnote-collab" }

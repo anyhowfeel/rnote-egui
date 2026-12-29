@@ -22,6 +22,10 @@ pub struct EngineConfig {
     pub snap_positions: bool,
     #[serde(skip)]
     pub visual_debug: bool,
+    /// Leaves out the shadow around the page, for a page which is shown as a plain area, where
+    /// it would show through a transparent page.
+    #[serde(skip)]
+    pub hide_page_shadow: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

@@ -28,7 +28,7 @@
 - **Diagrams**: shapes, connectors and labels.
 - **Draw together**: [encrypted peer-to-peer sessions](server/SECURITY.md#live-collaboration) with live cursors, or a [self-hosted workspace](server/README.md).
 
-<a id="handwriting-recognition"></a>Turning handwriting into plain text still needs a separate program, which you choose in Settings.
+<a id="handwriting-recognition"></a>**Text recognition** works the same way: click **Download Model** under Text Recognition in Settings (a small PP-OCR model, 21 MB) and handwriting turns into typed text on your own computer. A separate recognizer program can still be chosen in Settings.
 
 ## Download
 
