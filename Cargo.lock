@@ -5907,7 +5907,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-canvas"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -5932,7 +5932,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-cli"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "async-fs",
@@ -5951,7 +5951,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-collab"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "base64 0.23.1",
  "blake2 0.10.6",
@@ -5970,7 +5970,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-compose"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "approx",
@@ -5999,7 +5999,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-egui"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6044,7 +6044,7 @@ dependencies = [
 
 [[package]]
 name = "rnote-engine"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "approx",
@@ -6090,14 +6090,14 @@ dependencies = [
 
 [[package]]
 name = "rnote-frame"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "kurbo",
 ]
 
 [[package]]
 name = "rnote-render"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

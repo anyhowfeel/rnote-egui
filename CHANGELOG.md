@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.1 - 2026-12-29
+
+### Fixes
+
+- Linux: pens work on Wayland, with pressure, tilt, the eraser end and both side buttons. The first button pans while hovering, as on Windows. Menus and buttons react to the pen too.
+- Linux: a pen reported by several tablet devices, as with OpenTabletDriver, no longer draws every stroke twice.
+- The InkTeX v4 formula model downloads again. The file was replaced upstream and no longer matched its checksum.
+
+### Text recognition
+
+- Recognition is built in, as for formulas. Download the model once in Settings, then handwriting turns into text offline. A separate recognizer program can still be used.
+- The window that teaches Rnote your handwriting writes with the same pen as the page, and scribble to erase works in it.
+
 ## 0.16.0 - 2026-12-27
 
 ### Artist mode
