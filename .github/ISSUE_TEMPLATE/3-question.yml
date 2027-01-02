@@ -1,0 +1,11 @@
+name: Question
+description: Help with installing or using Rnote
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Mention your system and Rnote version if they matter.
+    validations:
+      required: true

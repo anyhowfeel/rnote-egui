@@ -44,6 +44,10 @@ cargo build --release -p rnote-egui --bin rnote
 
 See [BUILDING.md](BUILDING.md) for platform requirements.
 
+## Contributing
+
+Found a bug or missing something? [Open an issue](https://github.com/anyhowfeel/rnote-egui/issues/new/choose). To send code, read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report security problems [privately](SECURITY.md).
+
 ## Credits and licence
 
 This fork is based on [Rnote](https://github.com/flxzt/rnote) by Felix Zwettler and its contributors. It is licensed under GPL-3.0-or-later. See [LICENSE](LICENSE), [AUTHORS](AUTHORS) and [third-party notices](THIRD_PARTY_NOTICES.md).

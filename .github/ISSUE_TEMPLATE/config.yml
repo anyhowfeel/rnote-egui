@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/anyhowfeel/rnote-egui/security/advisories/new
+    about: Report it privately, not in a public issue.
+  - name: Bug in the original GTK app
+    url: https://github.com/flxzt/rnote/issues
+    about: This repository is a fork. Problems with upstream Rnote belong there.

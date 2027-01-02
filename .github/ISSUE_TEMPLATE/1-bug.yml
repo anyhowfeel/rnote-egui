@@ -1,0 +1,58 @@
+name: Bug report
+description: Something is broken or behaves differently than it should
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens?
+      description: What you see, and what you expected instead. Screenshots and recordings are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a new document
+        2. Select the brush
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rnote version
+      description: Shown in the About window. Add the commit if you built it yourself.
+      placeholder: "0.16.1"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: On Linux, include the desktop and whether it runs on Wayland or X11.
+      placeholder: Windows 11, or Arch Linux with KDE Plasma on Wayland
+    validations:
+      required: true
+  - type: input
+    id: tablet
+    attributes:
+      label: Tablet and driver
+      description: Only for pen or touch problems.
+      placeholder: Wacom CTL-6100WL, OpenTabletDriver 0.6.8
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "On Linux, run `RUST_LOG=warn,rnote=debug,rnote_canvas=debug rnote` in a terminal. Remove private file names."
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before sending
+      options:
+        - label: I searched the existing issues, including closed ones
+          required: true
+        - label: It happens in the latest release or on `main`
+          required: true
